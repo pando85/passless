@@ -1251,12 +1251,54 @@ fn descriptors_from_one_browser_take_no_connection_from_the_others() {
 }
 
 #[test]
+fn idle_connections_of_one_browser_user_leave_room_for_the_others() {
+    let f = Fixture::new(true);
+    let limits = one_request_at_a_time();
+    let server = TestServer::start_with(f.registry.clone(), limits, TransportOptions::default());
+    for (idle, other) in [
+        (&server.other_sock, &server.sock),
+        (&server.sock, &server.other_sock),
+    ] {
+        let mut idle: Vec<Client> = (0..=server.limiter.max_connections())
+            .map(|_| Client::connect(idle))
+            .collect();
+        assert_eq!(idle.last_mut().unwrap().next().unwrap()["code"], "busy");
+        let mut client = Client::connect(other);
+        let answer = client.hello_with(&f.bearer(Some("lease")), true);
+        assert_eq!(answer["type"], "hello", "{answer:?}");
+    }
+}
+
+#[test]
+fn a_browser_that_does_not_read_does_not_hold_up_the_end() {
+    let f = Fixture::new(false);
+    let options = TransportOptions {
+        write_timeout: Duration::from_secs(60),
+        ..TransportOptions::default()
+    };
+    let server = TestServer::start_with(f.registry.clone(), AgentRequestLimits::default(), options);
+    let mut client = server.connect();
+    client.hello(&f.bearer(Some("lease")));
+    let quick = Some(Duration::from_millis(500));
+    client.stream.set_write_timeout(quick).unwrap();
+    // Each is answered, until the daemon waits in a write.
+    let frame = json!({"type": "request", "id": 1, "op": "nope"}).to_string();
+    while write_frame(&mut client.stream, frame.as_bytes()).is_ok() {}
+    let (done, ended) = mpsc::channel();
+    thread::spawn(move || {
+        drop(server);
+        let _ = done.send(());
+    });
+    assert_eq!(ended.recv_timeout(READ_TIMEOUT), Ok(()));
+}
+
+#[test]
 fn a_refused_connection_does_not_hold_up_the_next_one() {
     let f = Fixture::new(true);
     let limits = one_request_at_a_time();
     let server = TestServer::start_with(f.registry.clone(), limits, TransportOptions::default());
     let idle: Vec<Client> = (0..server.limiter.max_connections())
-        .map(|_| server.connect())
+        .map(|_| Client::connect(&server.other_sock))
         .collect();
     thread::sleep(Duration::from_millis(300));
     let over: Vec<_> = (0..3)

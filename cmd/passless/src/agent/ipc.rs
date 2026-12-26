@@ -1007,7 +1007,7 @@ impl IpcServer {
                 access.expected_gid,
                 PROFILE_SOCK_MODE,
             )?;
-            let closer = Arc::default();
+            let closer = Closer::new(format!("the socket of the agents of profile {id_str}"));
             let listener = PrincipalListener {
                 socket: PeerFd::new(fd, &closer),
                 closer,
@@ -1294,6 +1294,11 @@ impl IpcServer {
 
         // SAFETY: `client_fd` keeps it open.
         let plain = peek(unsafe { BorrowedFd::borrow_raw(raw_fd) }, &mut [0]);
+        if let Err(e) = &plain
+            && let Some(listener) = self.principal_listeners.get(profile_id.as_str())
+        {
+            listener.closer.log_refused(e);
+        }
         let received = plain
             .map_err(CodecError::Io)
             .and_then(|_| SeqpacketCodec::recv_msg(raw_fd));

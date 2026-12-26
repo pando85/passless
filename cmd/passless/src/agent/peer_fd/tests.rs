@@ -4,7 +4,6 @@ use super::*;
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -152,6 +151,7 @@ fn the_reader_stops_before_a_descriptor() {
     for flags in [0, libc::MSG_OOB] {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (sent, _other) = UnixStream::pair().unwrap();
+        let ours = PeerFd::new(ours, &Arc::default());
         let mut reader = PlainReader::new(&ours).unwrap();
         (&theirs).write_all(b"plain").unwrap();
         let mut buf = [0; 16];
@@ -168,8 +168,21 @@ fn the_reader_stops_before_a_descriptor() {
     }
     let (ours, theirs) = UnixStream::pair().unwrap();
     drop(theirs);
+    let ours = PeerFd::new(ours, &Arc::default());
     let mut reader = PlainReader::new(&ours).unwrap();
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn descriptors_are_not_logged_each_time() {
+    let closer = Closer::new("a socket".to_string());
+    assert!(!closer.log_refused(&ErrorKind::WouldBlock.into()));
+    let refused = io::Error::from(ErrorKind::InvalidData);
+    assert!(closer.log_refused(&refused));
+    assert!(!closer.log_refused(&refused));
+    let before = Instant::now().checked_sub(REFUSED_LOG_INTERVAL).unwrap();
+    *closer.refused_logged.lock().unwrap() = Some(before);
+    assert!(closer.log_refused(&refused));
 }
 
 #[test]
