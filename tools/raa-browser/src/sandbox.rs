@@ -165,6 +165,32 @@ pub fn protect() -> Result<(), String> {
     Ok(())
 }
 
+/// Give up all capabilities. One that the program could give back does not count: it is for a process that executes
+/// nothing.
+pub fn drop_capabilities() -> Result<(), String> {
+    /// `struct __user_cap_header_struct`
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    const VERSION_3: u32 = 0x2008_0522;
+    let header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    // Effective, permitted and inheritable, twice 32 bits each.
+    let none = [0u32; 6];
+    // SAFETY: a plain call with valid pointers; this version of the header goes with two sets of three words.
+    if unsafe { libc::syscall(libc::SYS_capset, &raw const header, none.as_ptr()) } != 0 {
+        return Err(format!(
+            "cannot give up capabilities: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 /// Run the program as the first process of a PID namespace. Returns its exit code: 128 and the number of
 /// the signal, if one ended it.
 fn run_program(program: &[OsString]) -> Result<i32, String> {

@@ -7,8 +7,8 @@
 //! - **It resolves names itself and connects to an address that it checked**, so a name that changes its address
 //!   in between gets nowhere. If one address of a name is refused, the name is. No answer means no connection.
 //! - **It is hostile input all the way**: whoever took over the browser talks to it. It has a user, PID and IPC
-//!   namespace of its own, a seccomp filter without programs and Unix sockets, no files of the session, and
-//!   nothing of the daemon.
+//!   namespace of its own without capabilities, a seccomp filter without programs, Unix sockets and new namespaces, no
+//!   files of the session, and nothing of the daemon.
 //! - **It never says where a browser went.** Its log has numbers and the kind of an error.
 //!
 //! [`PROXY_PORT`]: passless_core::slot::PROXY_PORT
@@ -54,8 +54,13 @@ const MAX_ADDRESSES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Connections at once. More wait until one ends.
+    /// Connections at once. More wait until one ends. Chromium itself opens about 270 when pages hang.
     connections: usize,
+    /// New connections at once, and then one more each time that `next_connection` passed. The containers of a pod
+    /// share the ports that connections come from, and each one is taken for a minute after its end, so a browser
+    /// could take a website away from all others. One browser gets 2100 of 28000 this way.
+    new_connections: u32,
+    next_connection: Duration,
     /// Questions to the resolver at once. Each keeps a thread.
     lookups: usize,
     /// For the browser to say where it wants to go.
@@ -75,7 +80,9 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
-    connections: 256,
+    connections: 512,
+    new_connections: 300,
+    next_connection: Duration::from_millis(33),
     lookups: 32,
     greeting: Duration::from_secs(10),
     lookup: Duration::from_secs(6),
@@ -135,6 +142,8 @@ fn start(channel: BorrowedFd) -> Result<Option<Ready>, String> {
 
 /// Give up what a proxy does not need, for good: whoever took over the browser talks to it.
 fn confine() -> Result<(), String> {
+    // Those of its user namespace, which it has for no other reason than to have one.
+    sandbox::drop_capabilities()?;
     sandbox::protect()?;
     // The files of the session, with its cookies, are not among them.
     landlock::read_only_below(&RESOLVER_FILES)
@@ -232,6 +241,33 @@ impl Log {
     }
 }
 
+/// Limits new connections, see [`Limits::new_connections`].
+#[derive(Default)]
+struct Pace {
+    /// When all connections so far would have been let through one after the other.
+    until: Option<Instant>,
+}
+
+impl Pace {
+    /// Until the next connection may come.
+    async fn wait(&self, limits: &Limits) {
+        if let Some(until) = self.until {
+            let ahead = limits.next_connection * (limits.new_connections - 1);
+            sleep(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(ahead),
+            )
+            .await;
+        }
+    }
+
+    fn count(&mut self, limits: &Limits) {
+        let now = Instant::now();
+        self.until = Some(self.until.map_or(now, |until| until.max(now)) + limits.next_connection);
+    }
+}
+
 impl<O: Outside> Proxy<O> {
     fn new(rules: AddressRules, outside: O, limits: Limits) -> Self {
         Self {
@@ -245,10 +281,13 @@ impl<O: Outside> Proxy<O> {
     }
 
     async fn serve(self: Arc<Self>, listener: TcpListener) -> ! {
+        let mut pace = Pace::default();
         loop {
             let place = self.connections.clone().acquire_owned().await;
+            pace.wait(&self.limits).await;
             match listener.accept().await {
                 Ok((client, _)) => {
+                    pace.count(&self.limits);
                     let proxy = self.clone();
                     tokio::spawn(async move {
                         proxy.serve_client(client).await;

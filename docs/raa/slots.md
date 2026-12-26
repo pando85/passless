@@ -69,7 +69,7 @@ flowchart LR
 | A session and the passkeys, keys and tokens | The slot's container: it has no volume or secret of the daemon |
 | Two sessions at the same time | Two containers with two users: files, processes, memory limit |
 | A session and the next one in the slot | The launcher kills everything and empties all that a session can write to |
-| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits |
+| A session and its launcher | A user and a PID namespace, and another process group: the session cannot look into the launcher, and cannot name it to stop it or to change its limits. What it can see is the list of [connections](#the-network) |
 | The MCP server and the browser of a session | The same two namespaces, and a network for each. They share the volumes |
 | A browser and everything else on the network | It has none, but a proxy that connects to checked addresses: see [below](#the-network) |
 
@@ -321,22 +321,35 @@ flowchart TB
 - **Nothing goes around it.** The proxy passes on TCP connections and no packets, so there is no UDP: QUIC falls back to HTTP/2, and
   WebRTC finds no address to connect from. Chromium's settings are not what protects: a browser that was taken over is still in a
   network without any interface.
-- **IPv4 addresses inside IPv6 ones** (mapped, NAT64, 6to4) count as what they are inside.
-- **The proxy has a user, PID and IPC namespace of its own**, and a stricter filter: it starts no program and has no Unix sockets. The
-  browser cannot look into it or stop it. It is one process for each browser, and ends with it.
+- **IPv4 addresses inside IPv6 ones** (mapped, NAT64, 6to4) count as what they are inside. Of the other IPv6 addresses only those in
+  `2000::/3` are public.
+- **The proxy has a user, PID and IPC namespace of its own**, no capabilities, and a stricter filter: it starts no program, makes no
+  namespace and has no Unix sockets. The browser cannot read its memory or files, or stop it. It is one process for each browser,
+  and ends with it.
 - **The proxy cannot open the files of its session**, such as cookies: with the kernel's Landlock it gives up all but `/etc` and the
-  system's libraries. A kernel without Landlock (older than 5.13, or without `landlock` in its `lsm` list) works too, and the
-  launcher then logs a warning at its start. A proxy that was taken over could read those files there.
+  system's libraries. It works without Landlock too (a kernel older than 5.13 or without `landlock` in its `lsm` list, or a seccomp
+  profile that refuses it), and the launcher then logs a warning at its start. A proxy that was taken over could read those files there.
 - **It logs no site.** At most once a minute it writes to the slot's log how many connections to private or blocked addresses it
   refused, and how often DNS did not answer. If sites of yours stopped working, look there, and list them in `allow_private`.
 - **An agent learns that a site can't be reached, and not why.** A private name, one that does not exist and one without an answer
   look the same to it, so that no page can find out what there is on your network.
-- **What it does not do**: it does not limit what is sent to public addresses. A question to DNS is a way out too: a name such as
-  `secret.attacker.example` gets to the attacker's DNS server. And it cannot tell sites of `allow_private` apart by user.
+
+What the network of a slot does not do:
+
+- **It does not limit what is sent to public addresses.** A question to DNS is a way out too: a name such as
+  `secret.attacker.example` gets to the attacker's DNS server.
+- **It does not know which public services trust you.** A site that lets in your outgoing address without a password lets in the
+  browser as well.
+- **It cannot tell sites of `allow_private` apart by user.** They are open for all.
+- **It does not hide the connections of the container.** Whoever took over a browser can read the kernel's lists of connections
+  through the launcher and the proxy (`/proc/<pid>/net`), and cannot use them. Containers of a pod share a network. So there the
+  lists show the addresses that the browsers of *other* users are connected to, with the Unix user of the slot, and those of the
+  gateway's clients. With compose, each slot has a network of its own and shows only itself.
 
 | Limit for each browser | Value | Over it |
 | --- | --- | --- |
-| Connections at once | 256 | More wait until one ends |
+| Connections at once | 512 | More wait until one ends |
+| New connections | 300 at once, then 30 each second | More wait. The slots of a pod share the ports that connections come from |
 | Questions to DNS at once | 32 | More wait, up to the 6 s |
 | Time to say where to go | 10 s | The connection is closed |
 | Time for DNS, then to connect | 6 s, 10 s | Host unreachable |
@@ -352,8 +365,10 @@ blocked_networks = ["2001:db8:5::/48"]                  # nodes, pods and servic
 ```
 
 `allow_private` can open parts of `blocked_networks` too. Nothing opens the slot's own addresses: the containers of a pod share
-them, so there are the gateway's port and the metrics. **If the nodes of a cluster have public addresses, list them in
-`blocked_networks`**: the proxy cannot know them.
+them, so there are the gateway's port and the metrics.
+
+**List your own machines in `blocked_networks` if they have public addresses**: the nodes of a cluster, or the one Docker host, such as
+a rented server. The proxy cannot know them, and a container often reaches services there that the firewall closes to the outside.
 
 The proxy is in `tools/raa-browser/src/proxy.rs`, and the rules for addresses, which the gateway uses too, are in
 `passless-core/src/addresses.rs`.
@@ -561,7 +576,7 @@ The launcher tries out what a session needs before it connects, and says in the 
 | `... is used by another slot` | Two slots share a volume: give each its own |
 | `WARNING: the container may swap` | It connects all the same. Turn swap off, see [above](#what-a-browser-can-fill-up) |
 | `/ can be written to` | Make the root of the container read-only |
-| `WARNING: there is no Landlock here` | It connects all the same. Use a kernel that has it, see [above](#the-network) |
+| `WARNING: there is no Landlock here` | It connects all the same. Use a kernel that has it and the seccomp profile `contrib/raa/seccomp.json`, see [above](#the-network) |
 | `/data can be written to`, or another path | Mount nothing there that the slot's user can write to. The image declares a volume at `/data`, so a container has one even with a read-only root: mount an empty one over it, read-only (`--tmpfs /data:ro,size=4k`, or an `emptyDir` with `readOnly: true`) |
 | `the container has no memory limit` | Set one that covers the volumes and the browser |
 | `cannot read the memory limit` | The host needs control groups of version 2 |

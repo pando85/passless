@@ -12,8 +12,8 @@
 //! - **No kernel keyrings.** The session keyring comes from the launcher and would outlive a session.
 //! - **No extended attributes and access rules.** Those of a volume's own directory would outlive a
 //!   session, and there can be too many to list them.
-//! - **The proxy also starts no program, traces no process and has no Unix sockets.** A page sends it input, and
-//!   it is outside of the browser's network namespace.
+//! - **The proxy also starts no program, traces no process, makes no namespace and has no Unix sockets.** A page
+//!   sends it input, and it is outside of the browser's network namespace.
 //! - **No system calls of another architecture** (32-bit, x32), whose numbers mean something else.
 
 use std::io;
@@ -40,6 +40,15 @@ const ARCHITECTURE: u32 = 4;
 const ARG0: u32 = 16;
 const ARG1: u32 = 24;
 
+/// The flags of `clone` that make namespaces.
+const NAMESPACES: u32 = (libc::CLONE_NEWNS
+    | libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET) as u32;
+
 /// Who gets the filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -61,6 +70,7 @@ enum To {
     Family,
     Unsupported,
     Refuse,
+    Clone,
 }
 
 enum Step {
@@ -93,9 +103,21 @@ fn steps(arch: u32, whose: Filter) -> Vec<Step> {
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
             libc::SYS_socketpair,
+            // A new user namespace has all capabilities, and with them much more of the kernel.
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_mount,
+            libc::SYS_fsopen,
+            libc::SYS_open_tree,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_userfaultfd,
         ] {
             steps.push(Equal(call as u32, To::Refuse));
         }
+        // The flags of the newer call are behind a pointer. The C library takes the older one then.
+        steps.push(Equal(libc::SYS_clone3 as u32, To::Missing));
+        steps.push(Equal(libc::SYS_clone as u32, To::Clone));
     }
     let unix_socket = match whose {
         Filter::Session => To::UnixSocket,
@@ -114,6 +136,11 @@ fn steps(arch: u32, whose: Filter) -> Vec<Step> {
         Equal(SYS_SETXATTRAT, To::Unsupported),
         Equal(libc::SYS_socket as u32, To::Socket),
         Equal(libc::SYS_socketpair as u32, To::SocketPair),
+        Return(libc::SECCOMP_RET_ALLOW),
+        Label(To::Clone),
+        Load(ARG0),
+        And(NAMESPACES),
+        Unless(0, To::Refuse),
         Return(libc::SECCOMP_RET_ALLOW),
         Label(To::Socket),
         Load(ARG0),
@@ -250,6 +277,17 @@ mod tests {
             // SAFETY: a plain call; it is refused before it looks at anything.
             let traced = unsafe { libc::ptrace(libc::PTRACE_SEIZE, 1, 0, 0) };
             assert_eq!((traced, code(io::Error::last_os_error())), (-1, refused));
+            // SAFETY: plain calls. A child that should not be there ends at once.
+            unsafe {
+                assert_eq!(libc::unshare(libc::CLONE_NEWUSER), -1);
+                assert_eq!(code(io::Error::last_os_error()), refused);
+                let flags = libc::CLONE_NEWUSER | libc::SIGCHLD;
+                let child = libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0);
+                if child == 0 {
+                    libc::_exit(0);
+                }
+                assert_eq!((child, code(io::Error::last_os_error())), (-1, refused));
+            }
 
             let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             TcpStream::connect(server.local_addr().unwrap()).unwrap();

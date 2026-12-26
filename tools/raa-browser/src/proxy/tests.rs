@@ -85,6 +85,8 @@ impl Outside for Arc<Net> {
 fn limits() -> Limits {
     Limits {
         connections: 64,
+        new_connections: 1000,
+        next_connection: Duration::from_millis(1),
         lookups: 4,
         greeting: Duration::from_millis(500),
         lookup: Duration::from_millis(600),
@@ -456,6 +458,28 @@ async fn connections_over_the_limit_wait() {
     drop(first);
     let (code, _) = timeout(Duration::from_secs(5), third).await.unwrap();
     assert_eq!(code, DONE);
+}
+
+#[tokio::test]
+async fn new_connections_come_at_a_limited_rate() {
+    let next = Duration::from_millis(500);
+    let limits = Limits {
+        new_connections: 3,
+        next_connection: next,
+        ..limits()
+    };
+    let setup = start(Net::default(), Network::default(), limits).await;
+    let begin = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(setup.code("8.8.8.8").await, DONE);
+    }
+    // All of them at once, though a busy computer may take its time.
+    assert!(begin.elapsed() < 2 * next, "{:?}", begin.elapsed());
+    for _ in 0..2 {
+        assert_eq!(setup.code("8.8.8.8").await, DONE);
+    }
+    let least = 2 * next - Duration::from_millis(50);
+    assert!(begin.elapsed() >= least, "{:?}", begin.elapsed());
 }
 
 #[tokio::test]

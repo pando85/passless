@@ -407,13 +407,14 @@ impl Relay {
             && std::str::from_utf8(line).is_ok_and(|line| line.contains(PROXY_ERROR))
         {
             let mut message: Value = serde_json::from_slice(line).ok()?;
-            if let Some(content) = message["result"]["content"].as_array_mut() {
+            let content = message.pointer_mut("/result/content");
+            if let Some(content) = content.and_then(Value::as_array_mut) {
                 content.push(json!({ "type": "text", "text": UNREACHABLE }));
+                if let Some(snapshots) = &self.tools.snapshots {
+                    inline_snapshot(&mut message, |stamp| snapshots.read(stamp));
+                }
+                return serde_json::to_vec(&message).ok();
             }
-            if let Some(snapshots) = &self.tools.snapshots {
-                inline_snapshot(&mut message, |stamp| snapshots.read(stamp));
-            }
-            return serde_json::to_vec(&message).ok();
         }
         if let Some(snapshots) = &self.tools.snapshots
             && std::str::from_utf8(line).is_ok_and(|line| line.contains(SNAPSHOT_LINK))
@@ -1262,6 +1263,23 @@ mod tests {
         assert_eq!(closed, Some(unknown));
         assert_eq!(answer(true, "net::ERR_CERT_DATE_INVALID"), None);
         assert_eq!(answer(false, "net::ERR_SOCKS_CONNECTION_FAILED"), None);
+        // Whatever else has these words passes as it is.
+        let relay = Relay::new(Tools {
+            has_slot_proxy: true,
+            ..Tools::default()
+        });
+        let error = "net::ERR_SOCKS_CONNECTION_FAILED";
+        for line in [
+            json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": { "data": error } }),
+            json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32603, "message": error } }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": error } }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [error] }),
+            json!([error]),
+            json!(error),
+        ] {
+            let amended = relay.amend_server_line(line.to_string().as_bytes());
+            assert_eq!(amended, None, "{line}");
+        }
     }
 
     #[test]

@@ -242,7 +242,7 @@ fn is_local(ip: IpAddr) -> bool {
 const AZURE_PLATFORM: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
 
 /// Networks that are not part of the public Internet: private use, shared address space, protocol
-/// assignments, benchmarking, multicast, reserved, unique local, site-local and local NAT64; and
+/// assignments, benchmarking, multicast and reserved; every IPv6 address that nobody assigns for the Internet; and
 /// [`AZURE_PLATFORM`]. Some clusters number their pods from the less usual ones. The metadata services
 /// of other clouds are in these networks or link-local.
 fn is_private(ip: IpAddr) -> bool {
@@ -257,11 +257,8 @@ fn is_private(ip: IpAddr) -> bool {
                 || ip == AZURE_PLATFORM
         }
         IpAddr::V6(ip) => {
-            let [a, b, c, ..] = ip.segments();
-            (a & 0xfe00) == 0xfc00
-                || (a & 0xffc0) == 0xfec0
-                || (a & 0xff00) == 0xff00
-                || [a, b, c] == [0x64, 0xff9b, 1]
+            // All public addresses are in 2000::/3. Those with an IPv4 address inside are not judged here.
+            (ip.segments()[0] & 0xe000) != 0x2000
         }
     }
 }
@@ -324,6 +321,48 @@ mod tests {
             ("2001:db8:6::1", Err(Refused::Private)),
         ] {
             assert_eq!(check(&part, ip, None), expected, "{ip}");
+        }
+    }
+
+    #[test]
+    fn only_the_public_part_of_ipv6_is_public() {
+        let rules = rules(&["200:db8::/32"], &[]);
+        for ip in [
+            "fc00::1",
+            "fd12:3456::1",
+            "fec0::1",
+            "ff02::1",
+            "64:ff9b:1::a00:1",
+            // The translation prefix with more after it.
+            "64:ff9b:0:0:1::808:808",
+            // Another way to write an IPv4 address (RFC 2765).
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            // Private meshes.
+            "200::1",
+            "300::1",
+            "400::1",
+            "1fff::1",
+            "4000::1",
+            "5f00::1",
+            "fe00::1",
+        ] {
+            assert_eq!(
+                rules.check(ip.parse().unwrap(), None),
+                Err(Refused::Private),
+                "{ip}"
+            );
+        }
+        for ip in [
+            "2000::1",
+            "2606:4700::1",
+            "3fff:ffff::1",
+            "64:ff9b::8.8.8.8",
+            "::ffff:8.8.8.8",
+            "200:db8::1",
+        ] {
+            assert_eq!(rules.check(ip.parse().unwrap(), None), Ok(()), "{ip}");
         }
     }
 

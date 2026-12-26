@@ -987,6 +987,12 @@ fn program() {
                     }
                     "abstract" => failure(UnixStream::connect_addr(&abstract_name())),
                     "attack" => attack(PROXY),
+                    "capabilities" => capabilities(PROXY),
+                    "flood" => {
+                        let start = Instant::now();
+                        (0..360).for_each(|_| drop(through_proxy(to)));
+                        start.elapsed().as_millis().to_string()
+                    }
                     _ => panic!("{line}"),
                 });
             }
@@ -1019,6 +1025,26 @@ fn through_proxy(to: &str) -> String {
     let mut text = String::new();
     client.read_to_string(&mut text).unwrap();
     format!("{} {text}", answer[3])
+}
+
+/// What the process that was started as `program` may do in its user namespace.
+fn capabilities(program: &str) -> String {
+    let is_it =
+        |path: &Path| fs::read_to_string(path.join("cmdline")).is_ok_and(|line| line == program);
+    let mut paths = fs::read_dir("/proc")
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let status =
+        fs::read_to_string(paths.find(|path| is_it(path)).unwrap().join("status")).unwrap();
+    let sets = status.lines().filter(|line| {
+        ["CapInh", "CapPrm", "CapEff", "CapAmb"]
+            .iter()
+            .any(|set| line.starts_with(set))
+    });
+    let all = sets.map(|line| line.split_once(':').unwrap().1.trim());
+    all.map(|set| u64::from_str_radix(set, 16).unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Do all that a user may do to processes of its own to the one that was started as `victim`.
@@ -2039,6 +2065,8 @@ fn a_browser_gets_out_through_its_proxy_only() {
     // The proxy belongs to the same user, in another user and PID namespace.
     browser.tell("attack");
     browser.hears("1 seen, won []");
+    browser.tell("capabilities");
+    browser.hears("0 0 0 0");
     assert!(connections.try_recv().is_err());
     assert!(outside.accept().is_err());
     udp.set_nonblocking(true).unwrap();
@@ -2057,6 +2085,12 @@ fn a_browser_gets_out_through_its_proxy_only() {
         assert_eq!(browser.hear(), Some(format!("0 {address}")), "{host}");
         assert_eq!(connections.recv_timeout(WAIT).unwrap(), address);
     }
+    // One browser cannot use up what the slots of a pod share: after 300 connections come 30 in a second.
+    browser.tell(&format!("flood site.test {port}"));
+    other.tell(&format!("socks site.test {port}"));
+    other.hears("0 203.0.113.5");
+    let time: u32 = browser.hear().unwrap().parse().unwrap();
+    assert!(time >= 1900, "{time} ms");
     // The log counts, and says nothing about where the browser went.
     let log = container.log();
     assert!(log.contains("proxy refused 1 connections"), "{log}");

@@ -97,7 +97,8 @@ pub fn run(socket: &Path) -> Result<(), String> {
     if !landlock::is_available() {
         log(
             "WARNING: there is no Landlock here, so the browser's proxy could read the files of its session if \
-             somebody took it over: use a kernel that has it (5.13 or newer, with `landlock` in `lsm`)",
+             somebody took it over: use a kernel that has it (5.13 or newer, with `landlock` in `lsm`) and a seccomp \
+             profile that allows it",
         );
     }
     if slot.volumes.total() >= limits.memory {
