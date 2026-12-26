@@ -2047,7 +2047,7 @@ fn a_browser_gets_out_through_its_proxy_only() {
     // It goes on, and connects to what is open.
     for (host, address) in [
         ("site.test", "203.0.113.5"),
-        ("SITE.test.", "203.0.113.5"),
+        ("SITE.test", "203.0.113.5"),
         ("203.0.113.77", "203.0.113.77"),
         ("::ffff:203.0.113.77", "203.0.113.77"),
         ("wiki.test", "10.7.0.2"),

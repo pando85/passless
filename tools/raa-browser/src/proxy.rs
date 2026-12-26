@@ -143,12 +143,14 @@ fn confine() -> Result<(), String> {
 }
 
 fn prepare(rules: AddressRules) -> Result<Ready, String> {
-    confine()?;
+    // First: with a feature that another program of the same build may turn on, it makes a pair of Unix sockets. It
+    // starts no thread yet, so whatever runs here later is confined.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(LIMITS.lookups)
         .build()
         .map_err(|e| format!("cannot start the proxy: {e}"))?;
+    confine()?;
     // SAFETY: the launcher put the socket there, and nothing else in this process owns it.
     let listener = std::net::TcpListener::from(unsafe { OwnedFd::from_raw_fd(LISTENER) });
     let entered = runtime.enter();
