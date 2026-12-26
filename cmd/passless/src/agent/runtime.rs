@@ -201,7 +201,7 @@ fn build_escalation_service(
     })
 }
 
-/// Refuses a session or a browser of a disabled profile.
+/// Refuses a session, a browser or a sync of a disabled profile.
 fn require_enabled(profile_id: &ProfileId, profile: &ProfileRuntime) -> Result<(), ProtocolError> {
     if profile.enabled.load(Ordering::Acquire) {
         return Ok(());
@@ -4042,6 +4042,7 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             ));
         }
+        require_enabled(profile_id, profile)?;
         let own = !profile.backend.is_human();
         let store = super::sync::SyncStore {
             profile_id,
