@@ -53,7 +53,14 @@ async function call(name, args = {}) {
   return error ? `error: ${error.message}` : result.content.map(c => c.text || '').join('\n');
 }
 
-const open = url => call('browser_navigate', { url });
+/** Open a page. The error page of the one before may still be loading, and then Playwright gives up on this one. */
+async function open(url) {
+  for (let i = 0; ; i++) {
+    const text = await call('browser_navigate', { url });
+    if (i === 20 || !text.includes('is interrupted by another navigation to "chrome-error:')) return text;
+    await new Promise(done => setTimeout(done, 200));
+  }
+}
 
 /**
  * What came to the private address so far, without repeats. The site's own log says it: a page that shows it might
