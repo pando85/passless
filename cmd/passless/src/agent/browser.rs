@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+#[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -35,7 +36,7 @@ use super::cdp_relay::{
 use super::containment::{ContainmentPlan, ContainmentPolicy, refuse_if_hidraw_accessible};
 use super::launched::{LAUNCHED, Launched, is_running};
 use super::launcher::{
-    DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except,
+    DEFAULT_RLIMIT_CORE, HardenedChildSetup, bind_parent_death, cloexec_except, end,
     spawn_on_launcher_thread,
 };
 use super::profile_size::{OpenProfile, space_args, volume_is_full};
@@ -1812,8 +1813,7 @@ impl BrowserLauncher {
         };
 
         if !proc_identity.is_valid() {
-            let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            let _ = child.wait();
+            terminate_failed_browser_spawn(&mut child);
             return Err(LaunchError::SpawnFailed(format!(
                 "spawned pid {} has invalid identity (empty cgroup or zero start_time)",
                 pid
@@ -3589,15 +3589,16 @@ fn spawn_browser_hardened(
         .validate()
         .map_err(|e| LaunchError::HardeningFailed(e.to_string()))?;
 
-    let mut cmd = containment.wrap(build_browser_command(config, profile_dir)?);
+    let cmd = containment.wrap(build_browser_command(config, profile_dir)?);
 
     let fd_read = cdp.browser_from_daemon_read;
     let fd_write = cdp.browser_to_daemon_write;
     let hidraw_dir = containment.hidraw_dir_to_check();
     let parent = std::process::id() as libc::pid_t;
 
-    unsafe {
-        cmd.pre_exec(move || {
+    let in_child = move || {
+        // SAFETY: plain system calls in the new process, with descriptors that are open there.
+        unsafe {
             if fd_read != CDP_FD_READ {
                 if libc::dup2(fd_read, CDP_FD_READ) < 0 {
                     return Err(io::Error::last_os_error());
@@ -3628,17 +3629,27 @@ fn spawn_browser_hardened(
                 Some(dir) => refuse_if_hidraw_accessible(dir),
                 None => Ok(()),
             }
-        });
-    }
+        }
+    };
 
-    spawn_contained(cmd, containment)
+    // SAFETY: `in_child` is async-signal-safe.
+    unsafe { spawn_contained(cmd, in_child, containment) }
 }
 
 /// Spawn a browser command from the long-lived launcher thread (defect B1: its parent-death
 /// signal must mean "the daemon died", not "the request thread returned"), and turn the child's
 /// containment refusal into its actionable launch error.
-fn spawn_contained(cmd: Command, containment: &ContainmentPlan) -> Result<Child, LaunchError> {
-    spawn_on_launcher_thread(cmd).map_err(|e| match containment.refusal(&e) {
+///
+/// # Safety
+///
+/// As [`spawn_on_launcher_thread`].
+unsafe fn spawn_contained(
+    cmd: Command,
+    in_child: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+    containment: &ContainmentPlan,
+) -> Result<Child, LaunchError> {
+    // SAFETY: the caller answers for `in_child`.
+    unsafe { spawn_on_launcher_thread(cmd, in_child) }.map_err(|e| match containment.refusal(&e) {
         Some(message) => LaunchError::ContainmentRefused(message),
         None => LaunchError::SpawnFailed(e.to_string()),
     })
@@ -3748,8 +3759,9 @@ fn spawn_browser_port_mode(
     let hidraw_dir = containment.hidraw_dir_to_check();
     let parent = std::process::id() as libc::pid_t;
 
-    unsafe {
-        cmd.pre_exec(move || {
+    let in_child = move || {
+        // SAFETY: plain system calls in the new process.
+        unsafe {
             if trusted_same_user {
                 cloexec_except(&[0, 1, 2])?;
 
@@ -3768,10 +3780,11 @@ fn spawn_browser_port_mode(
                 Some(dir) => refuse_if_hidraw_accessible(dir),
                 None => Ok(()),
             }
-        });
-    }
+        }
+    };
 
-    spawn_contained(cmd, containment)
+    // SAFETY: `in_child` is async-signal-safe.
+    unsafe { spawn_contained(cmd, in_child, containment) }
 }
 
 /// Removes Chromium's `DevToolsActivePort` from a port-mode profile once the daemon has read the
@@ -3849,7 +3862,7 @@ fn terminate_failed_browser_spawn(child: &mut Child) {
     let pid = child.id();
     if child_state(pid) != ChildState::Gone {
         kill_with_descendants(pid);
-        let _ = child.wait();
+        end(child);
     }
 }
 
@@ -10873,8 +10886,6 @@ mod tests {
     /// the lease's pid (bwrap) and the browser it forked, not only the direct child.
     #[test]
     fn test_terminate_failed_browser_spawn_kills_the_whole_process_group() {
-        use std::os::unix::process::CommandExt;
-
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let mut cmd = Command::new("/bin/sh");
@@ -10924,8 +10935,6 @@ mod tests {
 
     #[test]
     fn test_child_survives_spawning_thread_exit_without_pdeathsig() {
-        use std::os::unix::process::CommandExt;
-
         let child = std::thread::spawn(|| {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c").arg("sleep 60");
@@ -10958,8 +10967,6 @@ mod tests {
 
     #[test]
     fn test_child_killed_by_pdeathsig_when_spawning_thread_exits() {
-        use std::os::unix::process::CommandExt;
-
         let child = std::thread::spawn(|| {
             let mut cmd = Command::new("/bin/sh");
             cmd.arg("-c").arg("sleep 60");

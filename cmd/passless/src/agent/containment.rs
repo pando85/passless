@@ -35,12 +35,12 @@ use std::io;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::launcher::HardenedChildSetup;
+use super::launcher::{HardenedChildSetup, end, spawn_on_launcher_thread};
 
 /// The `bwrap` options that give the browser a private `/dev` and tie it to its parent.
 pub const BWRAP_PRIVATE_DEV_ARGS: [&str; 6] =
@@ -336,8 +336,7 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<std::pr
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            end(child);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("did not finish within {} s", timeout.as_secs()),
@@ -345,6 +344,23 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<std::pr
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// What a process that ended left in its pipe, at most 4 KiB. Without a wait for more: another process
+/// of its user can have the pipe open.
+fn what_is_there(pipe: &mut ChildStderr) -> String {
+    let mut ready = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry.
+    if unsafe { libc::poll(&mut ready, 1, 0) } <= 0 {
+        return String::new();
+    }
+    let mut output = [0; 4096];
+    let read = pipe.read(&mut output).unwrap_or(0);
+    String::from_utf8_lossy(&output[..read]).into_owned()
 }
 
 /// Whether `bwrap` can build the private `/dev` for the browser's user: it runs `true` in it,
@@ -358,30 +374,26 @@ fn probe_bwrap(bwrap: &Path, setup: Option<&HardenedChildSetup>) -> Result<(), S
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(setup) = setup {
-        let setup = HardenedChildSetup {
-            bind_parent_death: false,
-            ..setup.clone()
-        };
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: `apply` is async-signal-safe and runs pre-exec.
-        unsafe {
-            command.pre_exec(move || setup.apply(&[0, 1, 2], parent));
+    let spawned = match setup {
+        Some(setup) => {
+            let setup = HardenedChildSetup {
+                bind_parent_death: false,
+                ..setup.clone()
+            };
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: `apply` is async-signal-safe.
+            unsafe { spawn_on_launcher_thread(command, move || setup.apply(&[0, 1, 2], parent)) }
         }
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", bwrap.display()))?;
+        None => command.spawn(),
+    };
+    let mut child = spawned.map_err(|e| format!("cannot run {}: {e}", bwrap.display()))?;
     let mut stderr = child.stderr.take();
     let status = wait_with_timeout(&mut child, BWRAP_PROBE_TIMEOUT)
         .map_err(|e| format!("{} {e}", bwrap.display()))?;
     if status.success() {
         return Ok(());
     }
-    let mut output = String::new();
-    if let Some(stderr) = stderr.as_mut() {
-        let _ = stderr.take(4096).read_to_string(&mut output);
-    }
+    let output = stderr.as_mut().map(what_is_there).unwrap_or_default();
     let detail = output.lines().next().unwrap_or("").trim();
     Err(format!(
         "{} cannot create a private /dev ({status}{}{}); unprivileged user namespaces may be \
@@ -625,9 +637,9 @@ fn hidraw_accessible_as(setup: &HardenedChildSetup, dev_dir: &std::ffi::CStr) ->
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: plain async-signal-safe syscalls, pre-exec.
-    unsafe {
-        command.pre_exec(move || {
+    let in_child = move || {
+        // SAFETY: plain async-signal-safe syscalls.
+        unsafe {
             if libc::setgroups(0, std::ptr::null()) < 0
                 || libc::setresgid(gid, gid, gid) < 0
                 || libc::setresuid(uid, uid, uid) < 0
@@ -635,9 +647,10 @@ fn hidraw_accessible_as(setup: &HardenedChildSetup, dev_dir: &std::ffi::CStr) ->
                 return Err(io::Error::last_os_error());
             }
             refuse_if_hidraw_accessible(&dev_dir)
-        });
-    }
-    match command.spawn() {
+        }
+    };
+    // SAFETY: `in_child` is async-signal-safe.
+    match unsafe { spawn_on_launcher_thread(command, in_child) } {
         Ok(mut child) => match wait_with_timeout(&mut child, BWRAP_PROBE_TIMEOUT) {
             Ok(status) if status.success() => Some(false),
             _ => None,
@@ -650,6 +663,7 @@ fn hidraw_accessible_as(setup: &HardenedChildSetup, dev_dir: &std::ffi::CStr) ->
 #[cfg(test)]
 pub(crate) mod tests {
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
 
     use super::*;
 
@@ -1006,5 +1020,23 @@ pub(crate) mod tests {
         assert!(why.contains("No permissions"), "{why}");
         assert_eq!(report.case, ContainmentCase::NotRequired);
         assert_eq!(report.hidraw_accessible, Some(false));
+    }
+
+    #[test]
+    fn the_probe_does_not_wait_for_a_process_that_keeps_its_output_open() {
+        let bin = tempfile::tempdir().unwrap();
+        let bwrap = bin.path().join("bwrap");
+        fs::write(
+            &bwrap,
+            "#!/bin/sh\necho 'no namespace' >&2\nsleep 60 &\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        for setup in [None, Some(same_user_setup())] {
+            let started = Instant::now();
+            let why = probe_bwrap(&bwrap, setup.as_ref()).unwrap_err();
+            assert!(why.contains("no namespace"), "{why}");
+            assert!(started.elapsed() < Duration::from_secs(30));
+        }
     }
 }
