@@ -56,9 +56,10 @@ impl Relayed {
             session_id: session.clone(),
             ended: None,
         };
-        let browsers = &runtime.profiles[profile].active_browser;
+        let profile_runtime = runtime.profiles.get(profile).unwrap();
+        let browsers = &profile_runtime.active_browser;
         browsers.lock().unwrap().insert(session.clone(), active);
-        let slot = &runtime.managed_sessions[profile];
+        let slot = &profile_runtime.sessions;
         slot.lock().unwrap().push(managed);
         let client = connect(&endpoint, None).unwrap();
         let mut relayed = Self {
@@ -89,14 +90,14 @@ impl Relayed {
             false,
             true,
             &[],
-            &runtime.profiles[profile],
+            &runtime.profiles.get(profile).unwrap(),
         );
         answer.unwrap_err().message
     }
 
     /// What the daemon tells the session about its browser.
     fn status(&self, runtime: &AgentRuntime, profile: &ProfileId) -> String {
-        let profile_runtime = &runtime.profiles[profile];
+        let profile_runtime = &runtime.profiles.get(profile).unwrap();
         match runtime.handle_browser_status(profile, &self.session, profile_runtime) {
             Ok(PrincipalResponse::BrowserStatus(status)) => status.status,
             other => panic!("{other:?}"),
@@ -244,7 +245,7 @@ fn a_relayed_browser_over_its_limit_is_ended_alone_and_its_agent_is_told() {
 
     // The agent is told once; then it may have a new browser. Its session goes on.
     assert_eq!(full.status(&runtime, &profile), "profile_over_limit");
-    let profile_runtime = &runtime.profiles[&profile];
+    let profile_runtime = &runtime.profiles.get(&profile).unwrap();
     runtime.agent_config.write().unwrap().firecrawl = Some(FirecrawlConfig {
         url: "http://127.0.0.1:3002".to_string(),
         sites: vec!["rp.test".to_string()],

@@ -230,9 +230,10 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
         session_id: session.clone(),
         ended: None,
     };
-    let browsers = &runtime.profiles[&profile].active_browser;
+    let profile_runtime = runtime.profiles.get(&profile).unwrap();
+    let browsers = &profile_runtime.active_browser;
     browsers.lock().unwrap().insert(session.clone(), active);
-    let slot = &runtime.managed_sessions[&profile];
+    let slot = &profile_runtime.sessions;
     slot.lock().unwrap().push(managed);
     for _ in 0..=FULL_RECORDS_PER_WINDOW {
         let requester = pre_request::Requester {
@@ -248,7 +249,12 @@ fn runtime_with_a_session(dir: &std::path::Path) -> (Arc<AgentRuntime>, ManagedI
             account: None,
         };
         runtime
-            .handle_request_access(&profile, &runtime.profiles[&profile], requester, request)
+            .handle_request_access(
+                &profile,
+                &runtime.profiles.get(&profile).unwrap(),
+                requester,
+                request,
+            )
             .unwrap();
     }
 

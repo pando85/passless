@@ -21,7 +21,7 @@ const CASES: &[(&str, bool, &str)] = &[
 ];
 
 fn sites(runtime: &AgentRuntime, profile: &ProfileId) -> SiteList {
-    runtime.sites_of(profile, &runtime.profiles[profile])
+    runtime.sites_of(profile, &runtime.profiles.get(profile).unwrap())
 }
 
 fn list(sites: &[(&str, SiteAccess)], not_allowed: &[&str], other_sites: SiteAccess) -> SiteList {
@@ -138,7 +138,12 @@ fn await_sign_in(
         deadline: Instant::now() + Duration::from_secs(60),
         external_principal: None,
     };
-    let answer = runtime.await_sign_in(profile, &runtime.profiles[profile], &requester, rp_id);
+    let answer = runtime.await_sign_in(
+        profile,
+        &runtime.profiles.get(profile).unwrap(),
+        &requester,
+        rp_id,
+    );
     let Ok(PrincipalResponse::SignIn(status)) = answer else {
         panic!("{answer:?}");
     };
@@ -161,7 +166,8 @@ fn a_refused_sign_in_is_recorded_with_the_limit_of_a_ceremony() {
     let one = ProfileId::new("one").unwrap();
     let managed = sleeping_session(&one);
     let session = managed.session_id.clone();
-    let slot = &runtime.managed_sessions[&one];
+    let profile = runtime.profiles.get(&one).unwrap();
+    let slot = &profile.sessions;
     slot.lock().unwrap().push(managed);
     let ask = |rp_id: &str| await_sign_in(&runtime, &one, &session, rp_id);
 

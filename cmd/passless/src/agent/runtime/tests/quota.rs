@@ -18,13 +18,13 @@ fn a_user_without_quota_begins_nothing_and_ends_as_always() {
     };
     let (runtime, _) = start_runtime(&dir);
     let id = ProfileId::new("one").unwrap();
-    let profile = &runtime.profiles[&id];
+    let profile = &runtime.profiles.get(&id).unwrap();
     let alice = ExternalPrincipal::new("oidc:idp:alice").unwrap();
     let bob = ExternalPrincipal::new("oidc:idp:bob").unwrap();
     let mut managed = sleeping_session(&id);
     managed.external_principal = Some(alice.clone());
     let session = managed.session_id.clone();
-    runtime.managed_sessions[&id].lock().unwrap().push(managed);
+    profile.sessions.lock().unwrap().push(managed);
 
     let quota = runtime.audit_gate.quota();
     quota.set(1);
