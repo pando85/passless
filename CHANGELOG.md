@@ -9,6 +9,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 This release keeps the daemon responsive when a browser or an agent's program misbehaves. Nothing in your configuration has to change.
 
+### Security
+
+These affect 0.37.0 and older. Update if agents or their browsers run as another user than passless, as in the RAA image and the Helm chart, or if you use `passless agent browser-control`. All of these need a browser or an agent's program that was taken over, or in the first case one that hangs. None of them gives access to a passkey.
+
+- A browser that did not read what it was sent stopped the answers to all agents, with `passless agent browser-control` (#856) ([c6b8df5](https://github.com/pando85/passless/commit/c6b8df55460d0a82438b086e0905ea3ff39a2d10)) ([d88454a](https://github.com/pando85/passless/commit/d88454a7f0657e60fa14491b3d36899575f45820))
+- A program of an agent or a browser could block the start of all sessions and browsers, and the end of expired sessions (#856) ([65224ce](https://github.com/pando85/passless/commit/65224cecd4c522f0efe0bde8130b59832051487e)) ([5ae64c6](https://github.com/pando85/passless/commit/5ae64c6a0b1b978035c9b122ba9aeebf9ab84383)) ([9273404](https://github.com/pando85/passless/commit/927340487496fe2570e15c65974d857c0afada89))
+- A browser could crash the daemon with very deep directories in its profile, if the daemon may open many files. With a low limit of open files its profile stayed on the disk. Look for `quarantine-*` in the browsers' runtime directory, and delete it while passless does not run (#856) ([8e3240e](https://github.com/pando85/passless/commit/8e3240e5920ee61d04ac553e2526f324429f4a06))
+- A browser could take all connections for sign-ins, so that those of other agents failed with `busy`. Each browser user now has a limit of its own (#856) ([a61bb9c](https://github.com/pando85/passless/commit/a61bb9c0530687910ed8812683e33357b1510b82))
+- A browser that did not read could delay the stop of the daemon so long that the last audit records were missing (#856) ([d88454a](https://github.com/pando85/passless/commit/d88454a7f0657e60fa14491b3d36899575f45820))
+
 ### Changed
 
 - End a browser that no longer reads what the daemon sends it for `passless agent browser-control`. The agent is told, and can start a new one (#856)
