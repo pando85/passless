@@ -9,11 +9,11 @@ const { HttpStatusError } = require('../lib/mcp-client');
 // rules. What the human approves for alice, or is still being asked for her, is of no use to bob, and nothing bob can do
 // takes it from her.
 //
-//   tools      besides the browser, bob's session offers the access tool only: nothing lists or revokes grants
+//   tools      besides the browser, bob's session offers the access tool and the two about sign-ins: nothing revokes grants
 //   pending    at rp-a both ask: two prompts, each naming its own profile. bob's is denied while alice's is pending; hers is
 //              then approved
-//   granted    the grant is in alice's store only. bob, asking again, is told of his cooldown and not that he may sign in; his
-//              sign-in is refused and does not reach the site. alice signs in without a prompt
+//   granted    the grant is in alice's store and in her list of sites only. bob, asking again, is told of his cooldown and not that
+//              he may sign in; his sign-in is refused and does not reach the site. alice signs in without a prompt
 //   hijacked   bob's token with alice's session ID cannot ask in her name
 //   withdrawn  at rp-b both ask; bob's session ends, and only his request is withdrawn: alice's is approved
 //   one-use    alice holds an approved registration at rp-c. bob's registration there does not use it: the human is asked,
@@ -22,6 +22,7 @@ const { HttpStatusError } = require('../lib/mcp-client');
 // The daemon has a human authenticator beside it, because an agents-only daemon asks nobody (E2E-67). So both profiles use
 // the human's store, and bob's own passkey is in reach of bob: only the missing grant stops him.
 const ACCESS = 'passless_request_access';
+const LIST_SITES = 'passless_list_sites';
 const HOSTS = ['rp-a.test', 'rp-b.test', 'rp-c.test', 'rp-d.test'];
 const person = () => ({
   mode: 'same-user',
@@ -73,7 +74,7 @@ scenario({ id: 'E2E-85', title: 'raa-gateway: a user cannot use, see or withdraw
 
   // ---- tools
   const tools = (await bob.listTools()).map(t => t.name);
-  assert.deepEqual(tools.filter(t => !t.startsWith('browser_')), [ACCESS], tools.join(', '));
+  assert.deepEqual(tools.filter(t => !t.startsWith('browser_')), [ACCESS, LIST_SITES, 'passless_sign_in'], tools.join(', '));
 
   // ---- pending
   assert.equal(await ask(alice, 'rp-a.test'), 'pending');
@@ -87,6 +88,10 @@ scenario({ id: 'E2E-85', title: 'raa-gateway: a user cannot use, see or withdraw
   // ---- granted
   assert.deepEqual(granted('alice'), ['rp-a.test']);
   assert.deepEqual(granted('bob'), []);
+  for (const [client, access] of [[alice, 'allowed'], [bob, 'asks_a_person']]) {
+    const { sites } = JSON.parse(toolText(await client.callTool(LIST_SITES, {})));
+    assert.deepEqual(sites.map(s => s.sign_in), [access, ...Array(3).fill('asks_a_person')], JSON.stringify(sites));
+  }
   assert.equal(await ask(alice, 'rp-a.test'), 'already_allowed');
   assert.equal(await ask(bob, 'rp-a.test'), 'cooldown');
   const refused = await pressLogin(bob, a, 'bob', 'Sign in with passkey');

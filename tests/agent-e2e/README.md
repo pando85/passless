@@ -260,9 +260,10 @@ E2E-81/cross-user: tokens `alice` and `bob` with their own profiles and stores, 
 and is refused with `alice`'s session ID, all with no request to Firecrawl; once both have signed in, each scrape sends its own
 user's cookie and returns their page.
 E2E-85: tokens `alice` and `bob` with the same `request` rules, in one daemon and gateway. An approval for `alice` does not let
-`bob` sign in, and his requests get prompts and answers of their own; his deny, his cooldown and the end of his session leave
-her pending request alone; his registration does not use the one she holds an approval for; his token with her session ID asks for
-nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other signing in without a prompt, both ways.
+`bob` sign in, and his list of sites does not show it. His requests get prompts and answers of their own; his deny, his cooldown
+and the end of his session leave her pending request alone; his registration does not use the one she holds an approval for; his
+token with her session ID asks for nothing. E2E-85/revoke: both hold a grant for the same site; revoking one leaves the other
+signing in without a prompt, both ways.
 E2E-90: a client of MCP 2026-07-28, which has no sessions, in front of both real MCP servers: the agent opens a browser with
 `passless_open_browser` and names it in every call, creates a passkey and signs in with it, has a second browser that is not signed in, and is
 told to open one after its browser has ended.
