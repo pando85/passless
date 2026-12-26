@@ -7,14 +7,14 @@
 # Needs docker, node (>= 20) and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke.sh
 # SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
-# SMOKE_CDP_EXPOSE=pipe runs it with the daemon's CDP relay instead of the browser's DevTools port.
+# SMOKE_CDP_EXPOSE=port runs it with the browser's DevTools port instead of the daemon's CDP relay.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 image=${RAA_IMAGE:-passless-raa:smoke}
 rp_image=${RAA_RP_IMAGE:-passless-raa-smoke-rp:smoke}
-expose=${SMOKE_CDP_EXPOSE:-port}
+expose=${SMOKE_CDP_EXPOSE:-pipe}
 rp_id="rp-a.test"
 run_id=raa-smoke-$$
 net=$run_id

@@ -791,6 +791,11 @@
           },
           "description": "Replaces the browser's command."
         },
+        "browserCdpExpose": {
+          "type": "string",
+          "enum": ["pipe", "port"],
+          "description": "How the MCP servers reach a browser: through the daemon, or at a port."
+        },
         "browserProfileMib": {
           "type": "integer",
           "minimum": 64,

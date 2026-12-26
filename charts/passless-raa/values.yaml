@@ -254,6 +254,10 @@ passless:
   reloadRules: true
   ## Replaces the browser's command and its default flags; keep --headless=new
   browserCommand: []
+  ## How the MCP servers reach a browser. `pipe`: through the daemon, which filters what they send, and the browser opens
+  ## no port. `port`: directly, at a random port inside the pod. Images older than 0.37.0 need `port`.
+  ## Ref: https://github.com/pando85/passless/blob/master/docs/agents/browser-tools.md#pipe-mode
+  browserCdpExpose: pipe
   ## MiB that the profile of each browser may take, with its cache and what websites store in it. A browser that takes more
   ## is ended, and its agent is told why.
   browserProfileMib: 128

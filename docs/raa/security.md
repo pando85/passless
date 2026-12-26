@@ -23,12 +23,12 @@ Inside the container:
   container's user can read. With [Vault](vault.md) the key alone opens nothing.
 - **Nothing reaches the host's authenticator.** There is no `/dev/uhid` and no D-Bus: the host sees
   no security key, and the container cannot sign for a browser outside it.
-- **The browser's DevTools port** (`browser_cdp_expose = "port"`) is bound to 127.0.0.1 inside the
-  container. Do not publish it, and see [the browser's own endpoints](#the-browsers-own-endpoints)
-  for why the agent's browser must not reach it either. With `browser_cdp_expose = "pipe"` in the
-  profile the browser opens no such port: the MCP servers reach it through the daemon's filtering
-  [relay](../agents/browser-tools.md#pipe-mode), which refuses every other process and every request
-  of a web page. `port` stays the setting of the image for now.
+- **The browser opens no DevTools port.** In the image's configuration and in the chart the MCP servers
+  reach the browser through the daemon's filtering [relay](../agents/browser-tools.md#pipe-mode)
+  (`browser_cdp_expose = "pipe"`), which refuses every other process and every request of a web page.
+  With `"port"` the browser listens on 127.0.0.1 inside the container instead. Do not publish that port, and
+  see [the browser's own endpoints](#the-browsers-own-endpoints) for why the agent's browser must not reach
+  it either.
 
 The compose file runs the container with no capabilities, `no-new-privileges`, a read-only root
 file system and a seccomp profile that adds only what Chromium's sandbox needs. Only Caddy publishes
@@ -106,8 +106,9 @@ Caddy's fixed address, so a client cannot choose the address it is throttled and
 
 ## The browser's own endpoints
 
-"Navigate anywhere" includes the container itself. The DevTools port is on the browser's loopback,
-and the browser reads the container's files, so an agent with only allowlisted tools could:
+"Navigate anywhere" includes the container itself. The browser reads the container's files, and with
+`browser_cdp_expose = "port"` its DevTools port is on its own loopback. So without the layers below, an agent
+with only allowlisted tools could:
 
 - open `http://127.0.0.1:<port>/json/list` or the DevTools inspector, and drive the browser
   through its CDP WebSocket with every command the gateway's allowlist refuses;
@@ -115,7 +116,7 @@ and the browser reads the container's files, so an agent with only allowlisted t
 - through CDP, make the browser download files into `/data`, for example a `.gitconfig` that runs
   a command on the next git operation of the `pass` backend.
 
-Three layers close this:
+Three layers close this, with either setting:
 
 - **Chromium policy in the image.** A managed policy
   ([chromium-policy.json](../../contrib/raa/chromium-policy.json), installed root-owned and
@@ -133,7 +134,7 @@ Three layers close this:
   the URL in the call: a page that redirects to `http://127.0.0.1:<port>/` gets past it, and the
   policy stops that.
 
-Do not set `browser_cdp_port` in the RAA profile. Unset, every browser picks a random loopback
+With `"port"`, do not set `browser_cdp_port` in the RAA profile. Unset, every browser picks a random loopback
 port, so a page does not know where the endpoint is (a fixed one would be in this documentation),
 and concurrent sessions, each with its own browser, do not collide: the daemon refuses a fixed
 port with more than one session per profile.

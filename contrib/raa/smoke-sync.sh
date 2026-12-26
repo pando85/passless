@@ -96,7 +96,7 @@ auth_mount = "jwt-sync"
 [agents.profiles.alice]
 mode = "same-user"
 principal_user = "passless"
-browser_cdp_expose = "port"
+browser_cdp_expose = "pipe"
 pre_request_actions = ["authenticate"]
 # The test CA is trusted for this browser only, by key pin.
 browser_command = ["/usr/local/bin/chromium", "--headless=new", "--ignore-certificate-errors-spki-list=$spki"]
