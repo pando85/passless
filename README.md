@@ -64,7 +64,7 @@ yay -S tpm2-tss passless-bin
 `tpm2-tss` and `libudev`. On Debian 13: `libtss2-esys-3.0.2-0t64 libtss2-tctildr0t64 libtss2-mu-4.0.1-0t64 libudev1`.
 
 ```bash
-version=0.36.0   # the latest release
+version=0.37.0   # the latest release
 git clone --depth 1 --branch "v$version" https://github.com/pando85/passless.git && cd passless
 file=passless-$version-x86_64-unknown-linux-gnu.tar.gz
 curl -fLO "https://github.com/pando85/passless/releases/download/v$version/$file" -fLO "https://github.com/pando85/passless/releases/download/v$version/$file.sha256"

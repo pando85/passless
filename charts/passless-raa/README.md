@@ -327,7 +327,9 @@ helm upgrade passless-raa oci://ghcr.io/pando85/helm-charts/passless-raa -n pass
 **To 0.37.0:** the daemon's audit log gets a limit of 512 MiB. If yours is larger, its oldest records are deleted at the
 first start: copy them first if you want to keep them, or set `audit.daemonMaxMib: 0`. 0.36.0 and older do not start with
 a log whose oldest records were deleted: before `helm rollback`,
-[move it away](https://github.com/pando85/passless/blob/master/docs/agents/audit.md#deleting-old-records).
+[move it away](https://github.com/pando85/passless/blob/master/docs/agents/audit.md#deleting-old-records). With `peers`,
+a pod of 0.36.0 that restarts during the upgrade may not start again, since it doesn't know this setting. Its sessions
+end, and the upgrade goes on and replaces it.
 
 To rotate the encryption key, add the new one to the Secret, point `encryption.key` to it and
 `encryption.previousKey` to the old one, and upgrade. With `peers` this takes

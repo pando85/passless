@@ -305,6 +305,8 @@ flowchart LR
   the identity provider as the user could get any token, so leave that site out of the user's passkeys; `*` does so by itself.
 - **Passkeys are sealed for the daemon** by the user's computer. Proxies and logs never have one in the clear. The key comes from
   `PASSLESS_ENCRYPTION_KEY`: whoever gets that, also years later, can open recorded requests.
+- **A new place needs a yes.** Before the user's computer sends passkeys to another server, to a new key of the server or from more
+  sites, it [asks on the desktop](sync.md#the-question-on-the-desktop). In the automatic mode it doesn't.
 - **A compromised server has everything that was sent to it.** The user's page says
   [what that means and what to do](sync.md#what-a-compromised-server-means).
 
