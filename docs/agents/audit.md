@@ -182,13 +182,13 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 14; readers accept every version
+Every record carries its schema version as `v`. This is version 15; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
 `principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
 `profile_over_limit`, version 10 `browser_cookies.read`, version 12 [`audit.delete`](#deleting-old-records), version 13
-`browser_lease.relay`, version 14 [`quota.reached`](#a-quota-for-each-user). Version 11 is not in use yet.
+`browser_lease.relay`, version 14 [`quota.reached`](#a-quota-for-each-user), version 15 the reason `passkey_limit`. Version 11 is not in use yet.
 
 ## External principal
 
@@ -250,6 +250,8 @@ profile-wide cooldown). The reasons of a refused pre-request (see [Asking in adv
 are `not_requestable` (the live rules do not resolve the action at the site to `request`, or this session
 does not own the browser), `pre_request_rate_limited` (the session has a request pending or asked too
 often) and `pre_request_not_enabled` (the profile does not list the action in `pre_request_actions`).
+`passkey_limit` is a registration for a store that has 512 passkeys or more
+([limit](rules.md#at-most-512-passkeys)).
 `credential_unavailable` (result `error`) is a sign-in that failed because the passkey store did not answer or
 could not read a passkey. With `credential_not_match` and `allow_credentials_mismatch` (result `denied`) the store
 answered: it has no passkey that this sign-in may use, or several and no rule to choose one. `headless` is a

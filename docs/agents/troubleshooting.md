@@ -162,6 +162,8 @@ Common causes:
   daemon). `wildcard_registration_cooldown`: a recent deny, timeout or repeated withdrawal started a
   profile-wide cooldown (`agents.escalation_cooldown`, 10 minutes by default), so a second site is
   refused too. A `localhost` registration is never matched through `*`; give it an exact rule.
+- **Registration refused with `passkey_limit`**: the store has 512 passkeys or more. Delete some that are no longer
+  needed ([limit](rules.md#at-most-512-passkeys)). Sign-ins still work.
 - **Sign-in fails at a site where the agent registered a passkey through `*`** (`credential_not_match`):
   from then on only the credentials registered there are candidates. If you deleted that credential,
   revoke the registration grant and register again.

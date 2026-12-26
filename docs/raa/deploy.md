@@ -171,6 +171,8 @@ docker compose up -d
 - **From 0.37.0 or older, with your own `config.toml`:** add `[agents.quota]` with `audit_mib_per_day = 8`, so that no user
   can [push out the audit records of the others](../agents/audit.md#a-quota-for-each-user). In your own `gateway.toml`, the key
   `audit_mib_per_day = 8` above the first `[table]` does [the same for requests](security.md#the-audit-trail).
+- **From 0.37.1 or older:** an agent can no longer create a passkey in a store that has
+  [512 or more](../agents/rules.md#at-most-512-passkeys). Sign-ins with all of them still work.
 - Live MCP sessions end on restart. A client's next request on its old session gets 404, and it
   must initialize a new one.
 
