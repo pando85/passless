@@ -191,6 +191,9 @@ impl SyncService {
             SyncAction::Put { .. } => Some(recorder.clone().put(SyncPutResult::Unknown)),
             SyncAction::Delete { .. } => Some(recorder.clone().delete(SyncDeleteResult::Unknown)),
         };
+        if unknown.is_some() && self.audit.begin(store.profile_id, principal).is_err() {
+            return SyncAnswer::Refused(SyncError::Busy);
+        }
         let mut turn = match self.turn(store.profile_id, unknown.map(recorded)) {
             Ok(turn) => turn,
             Err(error) => return SyncAnswer::Refused(error),
@@ -685,7 +688,9 @@ pub(crate) mod tests {
     use super::*;
 
     use crate::agent::audit::test_support::read_audit_events;
-    use crate::agent::audit::{FailAt, FaultPoint};
+    use crate::agent::audit::{FailAt, FaultPoint, now_ms};
+    use crate::agent::audit_events::AuditEventClass;
+    use crate::agent::quota::Owner;
     use crate::storage::LocalStorageAdapter;
     use crate::storage::envelope::StoreCipher;
     use crate::storage::envelope::tests::keyring;
@@ -741,6 +746,24 @@ pub(crate) mod tests {
 
     fn service(vault: Option<&VaultConfig>) -> Service {
         Service::new(Some(keyring(1, None)), vault, &SecurityConfig::default())
+    }
+
+    #[test]
+    fn a_user_without_quota_changes_nothing_and_still_reads() {
+        let (service, profile) = (service(None), Profile::local());
+        let quota = service.sync.audit.quota();
+        quota.set(1);
+        let owner = Owner::Profile(profile.id.clone());
+        quota.charge(owner, None, AuditEventClass::User, 2 << 20, now_ms());
+        let asked = profile.ask(&service, "", put(&service, LOCAL, &credential(1)));
+        assert_eq!(asked.answer, SyncAnswer::Refused(SyncError::Busy));
+        assert!(asked.record.is_none());
+        let asked = profile.ask(&service, "", SyncAction::Info);
+        assert!(matches!(asked.answer, SyncAnswer::Info(_)));
+
+        quota.set(0);
+        let asked = profile.ask(&service, "", put(&service, LOCAL, &credential(1)));
+        assert_eq!(asked.answer, SyncAnswer::Put(PutResult::Created));
     }
 
     /// The store of a profile after a sync of `passkey`.

@@ -182,9 +182,42 @@ pub fn dispatch_admin(output: OutputFormat, action: &AgentAdminAction) -> Result
         AgentAdminAction::Principals { action } => dispatch_admin_principals(output, action),
         AgentAdminAction::Browser { action } => dispatch_browser(output, action),
         AgentAdminAction::Audit { action } => dispatch_audit(output, action),
+        AgentAdminAction::Quota => dispatch_quota(output),
         AgentAdminAction::Sync { action } => dispatch_sync(output, action),
         AgentAdminAction::Shutdown { confirm } => dispatch_shutdown(output, *confirm),
     }
+}
+
+fn dispatch_quota(output: OutputFormat) -> Result<()> {
+    let mut client = connect_admin_client()?;
+    let answer = client.request(AdminRequest::Quota);
+    let answer = answer.map_err(|e| Error::Other(e.to_string()))?;
+    let AdminResponse::Quota(report) = answer else {
+        return Err(Error::Other("unexpected response".to_string()));
+    };
+    if matches!(output, OutputFormat::Json) {
+        return admin_output_json(&report);
+    }
+    let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+    match report.audit_bytes_per_day {
+        0 => println!("audit_mib_per_day: 0 (no quota)"),
+        bytes => println!("audit_mib_per_day: {}", bytes >> 20),
+    }
+    for used in &report.users {
+        let profile = used.profile_id.as_ref().map_or("-", |id| id.as_str());
+        print!(
+            "{} profile={profile} audit_mib={:.2} refusals_mib={:.2}",
+            used.user,
+            mib(used.audit_bytes),
+            mib(used.refusal_bytes)
+        );
+        match used.free_in {
+            Some(seconds) => println!(" full, free in {} min", seconds / 60 + 1),
+            None => println!(),
+        }
+    }
+    println!("total: {}", report.total);
+    Ok(())
 }
 
 fn dispatch_profile(output: OutputFormat, action: &AdminProfileAction) -> Result<()> {

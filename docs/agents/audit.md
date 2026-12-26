@@ -68,8 +68,8 @@ sequenceDiagram
   still an error. If the daemon ends between the record and the deletion, the next start deletes the file.
 - **The deleted records are gone.** A user who makes many records can push out the older ones, their own and those of
   others, and in time also the first `audit.delete` records. The newest one still says in `in_all` how many were deleted of
-  whom, but not what they did. Until there are limits for each user, only records that are [collected elsewhere](#collected-lines) are safe
-  from that. `verify-lines` accepts collected records that the files no longer have.
+  whom, but not what they did. [A quota for each user](#a-quota-for-each-user) prevents that, and records that are
+  [collected elsewhere](#collected-lines) are safe from it. `verify-lines` accepts collected records that the files no longer have.
 - **On a full disk** the daemon deletes the oldest file even below the limit and tries again. It keeps 256 KiB for
   the record about that, in `audit.reserve`. It never deletes the newest two files. If one deletion does not help, it
   deletes no more, and agent operations stop, as without a limit. Something else then takes the space, or a snapshot
@@ -84,6 +84,48 @@ sequenceDiagram
 - **An older version does not start with a shortened log** (0.36.0 and before: `sequence gap: expected 0`). To
   go back to one, remove `audit_max_mib` from the configuration, which it does not know, and move the audit
   directory away first. Keep it: the daemon then begins a new chain.
+
+### A quota for each user
+
+```toml
+[agents.quota]
+audit_mib_per_day = 8
+```
+
+limits what each user may write into the audit in a day. A user is the [external principal](#external-principal), or the
+profile if there is none. The default is 0, no quota; the RAA image and the Helm chart set 8.
+
+```mermaid
+flowchart TB
+    r["Something that will be recorded"] --> k{"What is it?"}
+    k -->|"a session, browser, signature,<br/>sync or command begins"| f{"Any of the<br/>quota left?"}
+    k -->|"it ends, or has a result"| w["Always recorded,<br/>and counts"]
+    k -->|"a refusal"| q{"Did refusals take<br/>a quarter of it?"}
+    f -->|yes| w
+    f -->|no| n["Refused as busy, with the time to wait"]
+    q -->|no| w
+    q -->|yes| c["Only counted"]
+    n --> t["quota.reached: at once, then<br/>once an hour with the number"]
+    c --> t
+```
+
+- **It comes back evenly**, a day's quota in a day, not at midnight. 8 MiB are about 4000 sign-ins; whoever has used them
+  up can sign in about 160 times an hour from then on.
+- **Nothing happens without a record.** What has begun may end, and is recorded, even over the quota.
+- **Refusals have a part of their own**, because a web page can cause them without the agent doing anything. So a page cannot
+  use up the quota of its visitor.
+- **What administrators do** counts for nobody, and neither do the daemon's own records.
+- A restart does not reset it: the daemon adds up the last 24 hours of its files. A [policy
+  reload](configuration.md#policy-reload) applies another value at once and ends no session.
+
+| Field of `quota.reached` | Meaning |
+|---|---|
+| `external_principal`, `profile_id` | The user, and the profile of their last record |
+| `quota` | `audit`: something could not begin. `audit_refusals`: refusals were only counted |
+| `refused` | How many since the record before |
+| `free_in` | Seconds until the quota allows something again |
+
+`passless agent-admin quota` lists who has used how much, those with the most first.
 
 ### When the daemon refuses its log
 
@@ -140,13 +182,13 @@ column, `agent_supplied`, names the field (it is empty for every other row). The
 and so the hash chain, are unchanged. Treat that text as untrusted: the daemon sanitizes it but does
 not vouch for it.
 
-Every record carries its schema version as `v`. This is version 13; readers accept every version
+Every record carries its schema version as `v`. This is version 14; readers accept every version
 and a field added later is read as absent from an older record. Version 4 added `credential_scope`
 and the wildcard registration reasons, version 5 the pre-request fields below, version 6 the
 `headless` deny reason, version 7 `external_principal` and the `principal.launch` and
 `principal.exit` records, version 8 the `sync.*` records, version 9 the revocation reason
 `profile_over_limit`, version 10 `browser_cookies.read`, version 12 [`audit.delete`](#deleting-old-records), version 13
-`browser_lease.relay`. Version 11 is not in use yet.
+`browser_lease.relay`, version 14 [`quota.reached`](#a-quota-for-each-user). Version 11 is not in use yet.
 
 ## External principal
 
@@ -279,6 +321,7 @@ either a record or part of a count. `suppressed` is null on every other record.
   browser itself, so the daemon has no record of it.
 - Daemon: start, stop, degraded state and recovery, including the human backend kind.
 - Deleted records (schema 12): [`audit.delete`](#deleting-old-records).
+- A used-up quota (schema 14): [`quota.reached`](#a-quota-for-each-user).
 
 Request caps answered `busy` before a ceremony exists write no operation record.
 

@@ -1418,6 +1418,8 @@ pub enum AgentAdminAction {
         #[command(subcommand)]
         action: AdminAuditAction,
     },
+    /// Show who has used how much of `[agents.quota]`, those with the most first
+    Quota,
     /// Copy a user's own passkeys into the store of a profile
     ///
     /// For a gateway that receives them from the user's passless. Standard input holds the user's

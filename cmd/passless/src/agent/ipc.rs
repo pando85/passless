@@ -805,7 +805,7 @@ pub trait PrincipalHandler: Send + Sync {
 
 /// Requests that may use the connections kept by [`RESERVED_ADMIN_CONNECTIONS`]: those that end a
 /// session, lock a store or withdraw a permission, the lists of profiles and sessions one needs for
-/// them, `SessionEnd` and `Metrics`, which only read memory too, and `WaitPrincipal`, which leaves at
+/// them, `SessionEnd`, `Metrics` and `Quota`, which only read memory too, and `WaitPrincipal`, which leaves at
 /// once.
 fn is_reserved(request: &AdminRequest) -> bool {
     matches!(
@@ -813,6 +813,7 @@ fn is_reserved(request: &AdminRequest) -> bool {
         AdminRequest::TerminatePrincipal { .. }
             | AdminRequest::RevokeSession { .. }
             | AdminRequest::RevokeAllSessions
+            | AdminRequest::Quota
             | AdminRequest::DisableProfile { .. }
             | AdminRequest::LockProfile { .. }
             | AdminRequest::ListProfiles

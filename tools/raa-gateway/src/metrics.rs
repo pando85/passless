@@ -10,8 +10,8 @@ use crate::daemon::Daemon;
 use crate::peer::forward::Forwards;
 
 use passless_core::metrics::{
-    AuditDeleteReason, Calls, CeremonyAction, DaemonMetrics, OperationResult, VaultOperation,
-    VaultResult,
+    AuditDeleteReason, Calls, CeremonyAction, DaemonMetrics, OperationResult, Quota,
+    VaultOperation, VaultResult,
 };
 
 use std::collections::BTreeMap;
@@ -377,6 +377,14 @@ fn write_daemon(out: &mut String, mut daemon: Option<DaemonMetrics>) -> fmt::Res
             let count = daemon.audit_deleted.get(&reason).unwrap_or(&0);
             sample(out, name, &[("reason", &reason)], count)?;
         }
+        let name = "passless_quota_refusals_total";
+        let help = "What users could not begin (audit), or refusals that were only counted (audit_refusals), \
+                    because of their quota.";
+        describe(out, name, "counter", help)?;
+        for quota in [Quota::Audit, Quota::AuditRefusals] {
+            let count = daemon.quota_refusals.get(&quota).unwrap_or(&0);
+            sample(out, name, &[("quota", &quota)], count)?;
+        }
     }
     for (name, help, value) in [
         (
@@ -591,6 +599,7 @@ mod tests {
             ..DaemonMetrics::default()
         };
         daemon.audit_deleted.insert(AuditDeleteReason::DiskFull, 5);
+        daemon.quota_refusals.insert(Quota::Audit, 3);
         let mut text = String::new();
         write_daemon(&mut text, Some(daemon)).unwrap();
         for expected in [
@@ -605,6 +614,8 @@ mod tests {
             "\npassless_removed_profiles_with_access 2\n",
             "passless_audit_deleted_total{reason=\"limit\"} 0\n\
              passless_audit_deleted_total{reason=\"disk_full\"} 5\n",
+            "passless_quota_refusals_total{quota=\"audit\"} 3\n\
+             passless_quota_refusals_total{quota=\"audit_refusals\"} 0\n",
         ] {
             assert!(text.contains(expected), "{expected}\nin\n{text}");
         }

@@ -43,6 +43,10 @@ is answered `busy` (the page sees `NotAllowedError`), never dropped: `max_concur
 (default 32), `max_requests_per_profile` (16), `max_requests_per_session` (8),
 `max_requests_per_connection` (8), each 1 to 1024.
 
+`[agents.quota]` limits what each user may use up in a day. `audit_mib_per_day` (0 to 1024, default 0: no limit) is what they
+may write into the audit; over it, nothing new begins for them ([Audit](audit.md#a-quota-for-each-user)). A policy reload
+applies another value at once.
+
 The control sockets have fixed limits. The administrative socket handles 48 requests at once. Of
 these, 16 are kept for revoking, locking, disabling, reloading, metrics and listing profiles and sessions:
 with 32 other requests under way, a further one is answered `busy`. Beyond 48, connections wait.

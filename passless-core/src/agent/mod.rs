@@ -5,7 +5,7 @@ pub mod protocol;
 pub mod resolve;
 
 pub use config::{
-    AgentConfig, AgentMode, AgentProfileConfig, AgentRequestLimits, AgentRpRule,
+    AgentConfig, AgentMode, AgentProfileConfig, AgentQuota, AgentRequestLimits, AgentRpRule,
     AgentStorageConfig, BoundedDuration, BrowserScope, CredentialSelection,
     DEFAULT_MAX_GRANTED_RULES, DeviceIdentity, LOCALHOST_RP_ID, LegacyConfigUse, MAX_GRANT_RP_IDS,
     PolicyAction, PreRequestAction, RuleAction, validate_rp_id,
@@ -26,9 +26,10 @@ pub use protocol::{
     PrincipalInstructions, PrincipalLaunchedResponse, PrincipalRequest, PrincipalRequestFrame,
     PrincipalResponse, PrincipalResponseFrame, ProfileDiagnosticReport, ProfileGrantedRules,
     ProfileInfo, ProfileList, ProfileStatusResponse, ProfileSummary, ProtocolError,
-    ProtocolVersion, RecommendedAction, RegisterCredentialRequest, RegisterCredentialResponse,
-    RequestFrame, ResponseFrame, Role, SeqpacketCodec, SessionEndReason, SessionEndResponse,
-    SessionInfo, SessionList, SyncAction, SyncAnswer, Validate, ValidationErrors,
+    ProtocolVersion, QuotaReport, QuotaUse, RecommendedAction, RegisterCredentialRequest,
+    RegisterCredentialResponse, RequestFrame, ResponseFrame, Role, SeqpacketCodec,
+    SessionEndReason, SessionEndResponse, SessionInfo, SessionList, SyncAction, SyncAnswer,
+    Validate, ValidationErrors,
 };
 pub use resolve::{
     GrantSource, MatchedRule, NoGrantedRules, RuleIdentity, resolve_rules, rule_for_host,

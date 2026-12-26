@@ -26,7 +26,11 @@ const MAX_START_URL_LEN: usize = 2048;
 /// earlier daemons refuse.
 /// Minor 8: `Sites`, `AwaitSignIn` and `SignInResult`.
 /// Minor 9: `AdminRequest::RevokeAllSessions`.
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 9 };
+/// Minor 10: `AdminRequest::Quota`.
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion {
+    major: 1,
+    minor: 10,
+};
 
 const MAX_RP_ID_LEN: usize = 253;
 const MAX_USER_NAME_LEN: usize = 256;
@@ -392,6 +396,8 @@ pub enum AdminRequest {
     },
     /// End every session of every profile at once.
     RevokeAllSessions,
+    /// Who used how much of `[agents.quota]`.
+    Quota,
     AuditStatus,
     AuditVerify,
     AuditExport {
@@ -612,6 +618,7 @@ pub enum AdminResponse {
         /// The principal sessions that ended.
         sessions: u32,
     },
+    Quota(QuotaReport),
     AuditStatus(AuditStatusResponse),
     AuditVerified(AuditVerifyResponse),
     AuditExported(AuditExportedResponse),
@@ -1227,26 +1234,68 @@ pub struct SessionList {
     pub total: u32,
 }
 
+/// What users have used of `[agents.quota]`, those with the most first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaReport {
+    /// What a user may write into the audit in a day; 0: there is no quota.
+    pub audit_bytes_per_day: u64,
+    /// As many as fit into one message.
+    pub users: Vec<QuotaUse>,
+    /// How many there are.
+    pub total: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaUse {
+    /// The external principal, or `profile:<id>`.
+    pub user: String,
+    /// The profile of the last record that names one.
+    pub profile_id: Option<ProfileId>,
+    /// What counts of the audit now.
+    pub audit_bytes: u64,
+    /// Of these, refusals.
+    pub refusal_bytes: u64,
+    /// Seconds until something can begin again; absent if it can now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_in: Option<u64>,
+}
+
+impl QuotaReport {
+    pub fn new(audit_bytes_per_day: u64, mut users: Vec<QuotaUse>) -> Self {
+        let total = u32::try_from(users.len()).unwrap_or(u32::MAX);
+        users.truncate(fitting(&users));
+        Self {
+            audit_bytes_per_day,
+            users,
+            total,
+        }
+    }
+}
+
+/// How many of these fit into one message.
+fn fitting<T: Serialize>(items: &[T]) -> usize {
+    /// Left for the rest of the response.
+    const ENVELOPE: usize = 512;
+
+    let mut size = ENVELOPE;
+    let fit = items.iter().take_while(|item| {
+        size += serde_json::to_vec(item).map_or(MAX_MESSAGE_SIZE, |json| json.len() + 1);
+        size <= MAX_MESSAGE_SIZE
+    });
+    fit.count()
+}
+
 impl SessionList {
     /// The sessions after `after` that fit into one message.
     pub fn page(mut sessions: Vec<SessionInfo>, after: Option<&PrincipalSessionId>) -> Self {
-        /// Left for the rest of the response.
-        const ENVELOPE: usize = 512;
-
         let total = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
         sessions.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
         if let Some(after) = after {
             sessions.retain(|session| session.session_id.as_str() > after.as_str());
         }
-        let mut size = ENVELOPE;
-        let fitting = sessions
-            .iter()
-            .take_while(|session| {
-                size += serde_json::to_vec(session).map_or(MAX_MESSAGE_SIZE, |json| json.len() + 1);
-                size <= MAX_MESSAGE_SIZE
-            })
-            .count();
-        sessions.truncate(fitting);
+        sessions.truncate(fitting(&sessions));
         Self { sessions, total }
     }
 }
@@ -1750,6 +1799,7 @@ impl Validate for AdminRequest {
             | Self::ShowSession { .. }
             | Self::RevokeSession { .. }
             | Self::RevokeAllSessions
+            | Self::Quota
             | Self::SessionEnd { .. }
             | Self::ListProfiles
             | Self::EnableProfile { .. }

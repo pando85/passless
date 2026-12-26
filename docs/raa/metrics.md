@@ -57,6 +57,7 @@ The daemon's numbers, which the gateway asks for:
 | `passless_removed_profiles_with_access` | | Profiles that such a refused file no longer has: their agents keep their access until the daemon restarts. The daemon's log names them. In the Helm chart, the pods are being replaced in this case |
 | `passless_audit_size_bytes` | | What the files of the daemon's audit take |
 | `passless_audit_deleted_total` | `reason` | Records that were deleted with the oldest file. `limit`: the audit had [the size that it may have](../agents/audit.md#deleting-old-records). `disk_full`: something else took the space |
+| `passless_quota_refusals_total` | `quota` | Requests of users who have used up [their quota](../agents/audit.md#a-quota-for-each-user). `audit`: something new could not begin. `audit_refusals`: a refusal was only counted. The log and the audit name them |
 | `passless_audit_dropped_total` | | As above, for the daemon's audit |
 
 A daemon that is busy may answer late: after 2 seconds a reader gets its last
@@ -68,8 +69,8 @@ know is left out, and a count that the daemon does not know is 0. A `result`, `o
 does not know makes `passless_up` 0, and so does a daemon from before these metrics.
 
 A series with a label appears the first time that it counts something. Prometheus' `increase` does not see the first step
-of a series that begins with it, so these are there at once: those of `raa_gateway_forwards_total` and
-`passless_audit_deleted_total`, `blocked` of `raa_gateway_auth_backoffs_total`, the failures of
+of a series that begins with it, so these are there at once: those of `raa_gateway_forwards_total`,
+`passless_audit_deleted_total` and `passless_quota_refusals_total`, `blocked` of `raa_gateway_auth_backoffs_total`, the failures of
 `raa_gateway_session_starts_total`, `error` of `passless_ceremonies_total`, and, after the first request to Vault, `refused`
 and `unavailable` of `passless_vault_requests_total`. All start at zero with the process.
 
@@ -122,7 +123,7 @@ Like the metrics, neither names a user or a site: the audit does.
 | `PasslessAuditDeleted` | The oldest audit records went, because the audit had its full size. They are lost if you do not collect the logs, and somebody may have caused it to hide something: [whose they were](security.md#the-audit-trail) |
 | `PasslessAuditIncomplete` | Records could not be written to the gateway's file, or your log collector misses some |
 | `PasslessRaaFull` | No room for more sessions for 10 minutes |
-| `PasslessUserOverQuota` | A user or token starts too many sessions, and some were refused. The gateway's audit names them, with the outcome `start_limit` |
+| `PasslessUserOverQuota` | A user or token starts too many sessions (the gateway's audit names them, with the outcome `start_limit`), or has used up [their part of the audit](../agents/audit.md#a-quota-for-each-user) |
 | `PasslessSessionsFail`, `PasslessSignInsFail`, `PasslessVaultFails` | More than three sessions, sign-ins or requests to Vault failed |
 | `PasslessProfileVolumeFull` | The volume with the browsers' profiles is more than 90 % full |
 | `PasslessBrowsersDoNotStart` | More than three browsers of a pod did not start within 15 minutes |
