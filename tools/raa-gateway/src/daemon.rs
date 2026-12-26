@@ -1,10 +1,14 @@
 //! What the daemon counts, asked for at its administrative socket when somebody reads the metrics.
 
+use crate::files::restore_limit;
+
 use passless_core::metrics::{DaemonMetrics, QUESTION, parse_answer};
 
-use std::io;
+use std::collections::BTreeSet;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -88,6 +92,37 @@ async fn ask(path: &Path) -> io::Result<Option<DaemonMetrics>> {
         Ok(0) | Err(_) => Ok(None),
         Ok(length) => Ok(Some(parse_answer(&answer[..length])?)),
     }
+}
+
+/// The IDs of the daemon's enabled profiles; `None` when it does not answer.
+pub fn daemon_profiles(passless: &Path) -> Option<BTreeSet<String>> {
+    let mut command = Command::new(passless);
+    command
+        .args(["agent-admin", "profile", "list"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    restore_limit(&mut command);
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = stdout.read_to_string(&mut text);
+        let _ = sender.send(read.map(|_| text));
+    });
+    let text = receiver.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    let _ = child.wait();
+    let answer: serde_json::Value = serde_json::from_str(&text.ok()?.ok()?).ok()?;
+    let profiles = answer.pointer("/data/profiles")?.as_array()?;
+    Some(
+        profiles
+            .iter()
+            .filter(|profile| profile["enabled"] == true)
+            .filter_map(|profile| Some(profile["profile_id"].as_str()?.to_string()))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

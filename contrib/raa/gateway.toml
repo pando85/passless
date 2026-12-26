@@ -68,6 +68,9 @@ trusted_proxies = []
 allow_private = []
 # allow_private = ["192.168.1.0/24", "wiki.corp.example"]
 
+# Apply changes of the users and rules in this file without a restart. Mount the directory with it, not the file alone.
+# reload_on_change = true
+
 # Users of an identity provider, by access token (docs/raa/oidc.md), besides the static tokens.
 # [[oidc]]
 # name = "idp"

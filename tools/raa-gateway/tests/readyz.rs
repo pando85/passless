@@ -162,6 +162,7 @@ impl Gateway {
                 settle: SETTLED + Duration::from_secs(3),
             }),
             cut: Arc::default(),
+            follow: None,
             tls: None,
             daemon_socket: dir.path().join("admin.sock"),
             server: McpServer::Playwright,

@@ -711,6 +711,74 @@ fn oidc_settings_survive_print_config_and_unsafe_ones_are_refused() {
 }
 
 /// A static token may use the profile of a rule, but whoever starts the gateway should know.
+/// Who is only taken off the list can still have access, and the log says so.
+#[test]
+fn serve_applies_changed_users_and_tells_who_is_still_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.toml");
+    let text = |top: &str, people: &str| {
+        format!(
+            "reload_on_change = true\n{top}[[oidc]]\nname = \"idp\"\nissuer = \"https://127.0.0.1:1\"\n\
+             audiences = [\"mcp\"]\nrequired_scopes = [\"s\"]\n{people}"
+        )
+    };
+    let user = "[[oidc.users]]\nsubject = \"alice-id\"\nprofile = \"alice\"\n";
+    let rule = "[[oidc.rules]]\nclaims = { role = \"staff\" }\nprofile = \"team\"\nshared = true\n";
+    std::fs::write(&config, text("", &format!("{user}{rule}"))).unwrap();
+    let mut child = gateway()
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--passless",
+            "/bin/false",
+            "--tokens",
+        ])
+        .arg(dir.path().join("tokens.toml"))
+        .arg("--config")
+        .arg(&config)
+        .env("RUST_LOG", "info")
+        .env("RUST_LOG_STYLE", "never")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let wait = |expected: &str| loop {
+        let line = rx.recv_timeout(Duration::from_secs(40));
+        let line = line.unwrap_or_else(|_| panic!("no line with {expected}"));
+        assert!(
+            !line.contains("in force") || expected == "in force",
+            "{line}"
+        );
+        if line.contains(expected) {
+            break line;
+        }
+    };
+    wait("listening on");
+    std::fs::write(&config, text("max_sessions = 3\n", rule)).unwrap();
+    let line = wait("nothing of the changed");
+    for part in [
+        "max_sessions",
+        "waits for the restart",
+        "STILL HAVE it: user 'alice-id' of 'idp'",
+    ] {
+        assert!(line.contains(part), "{line}");
+    }
+    std::fs::write(&config, text("", rule)).unwrap();
+    let line = wait("user 'alice-id' of 'idp' is no longer listed");
+    assert!(line.contains("if a rule matches their token"), "{line}");
+    assert!(line.contains("to block them: blocked = true"), "{line}");
+    wait("in force");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 #[test]
 fn serve_warns_of_a_token_with_the_profile_of_a_rule() {
     let dir = tempfile::tempdir().unwrap();

@@ -108,6 +108,9 @@ struct Histogram {
 pub struct Metrics {
     sessions: AtomicUsize,
     draining_since: OnceLock<Instant>,
+    /// Whether the config file is in force, and how many users and rules a refused one takes the access from. `None`:
+    /// it is not followed.
+    config: Mutex<Option<(bool, usize)>>,
     /// By family and label value.
     events: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
     responses: Mutex<BTreeMap<u16, u64>>,
@@ -148,6 +151,14 @@ impl Metrics {
 
     pub fn audit_deleted(&self, records: u64) {
         self.audit_deleted.fetch_add(records, Ordering::Relaxed);
+    }
+
+    /// The config file is in force, or was refused, and `waiting` users and rules keep an access that it takes away.
+    /// `None`: the file does not say who, so their number is as before.
+    pub fn config(&self, applied: bool, waiting: Option<usize>) {
+        let mut config = lock(&self.config);
+        let before = config.map_or(0, |(_, waiting)| waiting);
+        *config = Some((applied, waiting.unwrap_or(before)));
     }
 
     pub fn audit_failed(&self) {
@@ -193,6 +204,17 @@ impl Metrics {
         describe(out, name, "gauge", help)?;
         let since = self.draining_since.get().map(Instant::elapsed);
         sample(out, name, &[], since.unwrap_or_default().as_secs_f64())?;
+
+        if let Some((applied, waiting)) = *lock(&self.config) {
+            let name = "raa_gateway_config_applied";
+            let help = "Whether the changed config file is in force. 0: it was refused.";
+            describe(out, name, "gauge", help)?;
+            sample(out, name, &[], u8::from(applied))?;
+            let name = "raa_gateway_removed_users_with_access";
+            let help = "Users and rules that a refused config file blocks or no longer has.";
+            describe(out, name, "gauge", help)?;
+            sample(out, name, &[], waiting)?;
+        }
 
         let mut events = lock(&self.events).clone();
         // From the start: Prometheus does not see the first step of a series that begins with it, and an

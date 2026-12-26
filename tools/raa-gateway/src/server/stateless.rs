@@ -270,6 +270,9 @@ impl Form {
             Unserved::NotOpened(NotOpened::Spawn) => {
                 "The browser cannot be started. The operator of this gateway has to look at it."
             }
+            Unserved::NotOpened(NotOpened::AccessChanged) => {
+                "Your access was changed just now, so there is no browser. Try again."
+            }
             Unserved::UnknownUser => unreachable!("answered above"),
         };
         if self.is_call {

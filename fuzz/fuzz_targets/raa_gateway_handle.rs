@@ -5,7 +5,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use raa_gateway::handle::{EnvKeys, Handle, Handles, Place};
-use raa_gateway::token::{Credential, Principal};
+use raa_gateway::token::{Credential, Principal, TokenClaims};
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::LazyLock;
@@ -23,6 +23,7 @@ fn user(subject: &str) -> Principal {
         server: None,
         credential: Credential::Oidc { unlock_store: true },
         rule: None,
+        claims: TokenClaims::default(),
     }
 }
 

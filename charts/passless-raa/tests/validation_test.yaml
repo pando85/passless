@@ -175,6 +175,9 @@ tests:
       oidc: {enabled: true, issuer: "https://idp.example", audiences: [mcp], requiredScopes: [s], blocked: [a]}
       users: [{name: alice, subject: a}]
     asserts: [{failedTemplate: {errorPattern: "also in oidc.blocked"}}]
+  - it: Refuses to block a user who connects with a token
+    set: {users: [{name: alice, blocked: true}]}
+    asserts: [{failedTemplate: {errorPattern: "revoke the token instead"}}]
   - it: Refuses a name for the audit that the gateway refuses
     set:
       workloadIdentity: [{name: my.cluster, issuer: "https://k8s.example", audience: raa, rules: [{name: agents, claims: {sub: a}, shared: true}]}]

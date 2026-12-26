@@ -8,8 +8,9 @@ metadata:
     {{- include "passless-raa.labels" . | nindent 4 }}
 data:
   config.toml: |
-    {{- $restartId := include "passless-raa.restartId" . }}
-    {{- include "passless-raa.config" (dict "Values" .Values "Chart" .Chart "Release" .Release "Template" .Template "restartId" $restartId) | nindent 4 }}
+    {{- $context := dict "Values" .Values "Chart" .Chart "Release" .Release "Template" .Template }}
+    {{- $context = set $context "restartId" (include "passless-raa.restartId" .) }}
+    {{- include "passless-raa.config" $context | nindent 4 }}
   gateway.toml: |
-    {{- include "passless-raa.gatewayConfig" . | nindent 4 }}
+    {{- include "passless-raa.gatewayConfig" $context | nindent 4 }}
 {{- end }}

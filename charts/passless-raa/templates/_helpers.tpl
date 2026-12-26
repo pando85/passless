@@ -357,7 +357,7 @@ Seconds until the pod is killed. With peers: the time to drain, and then at leas
 {{- if .subject -}}
 {{- if not $v.oidc.enabled -}}{{- fail (printf "users: %q has a subject, which needs oidc.enabled" .name) -}}{{- end -}}
 {{- if has .subject $subjects -}}{{- fail (printf "users: the subject of %q is listed twice" .name) -}}{{- end -}}
-{{- if has .subject ($v.oidc.blocked | default list) -}}{{- fail (printf "users: %q is also in oidc.blocked: remove one of the two" .name) -}}{{- end -}}
+{{- if has .subject ($v.oidc.blocked | default list) -}}{{- fail (printf "users: %q is also in oidc.blocked: write blocked=true in users instead" .name) -}}{{- end -}}
 {{- $subjects = append $subjects .subject -}}
 {{- $ownedSubject := include "passless-raa.ownedSubject" $v.oidc.issuer -}}
 {{- if not (regexMatch $ownedSubject .subject) -}}
@@ -365,6 +365,9 @@ Seconds until the pod is killed. With peers: the time to drain, and then at leas
 {{- end -}}
 {{- else if $v.vault.enabled -}}
 {{- fail (printf "users: %q needs a subject: with vault.enabled, their access token opens their store" .name) -}}
+{{- end -}}
+{{- if and .blocked (not .subject) -}}
+{{- fail (printf "users: %q cannot be blocked without a subject: revoke the token instead (raa-gateway token revoke)" .name) -}}
 {{- end -}}
 {{- end -}}
 {{- if and $v.sync.enabled (not $subjects) -}}
@@ -385,8 +388,8 @@ Limit of the daemon's audit log in MiB; 0: none. Not `default`, which takes 0 fo
 {{- end -}}
 
 {{/*
-What the pod must start again for: both files, but the first one without the rules for sites if the daemon follows these
-by itself.
+What the pod must start again for: both files, but without what the daemon and the gateway apply while they run. That is the
+rules for sites, and who gets which of the profiles.
 */}}
 {{- define "passless-raa.restartConfig" -}}
 {{- $v := .Values -}}
@@ -397,7 +400,7 @@ by itself.
 {{- range $v.workloadIdentity -}}{{- $entries = concat $entries (.rules | default list) -}}{{- end -}}
 {{- range $entries -}}{{- $_ := unset . "rules" -}}{{- end -}}
 {{- end -}}
-{{- $context := dict "Values" $v "Chart" .Chart "Release" .Release "Template" .Template -}}
+{{- $context := dict "Values" $v "Chart" .Chart "Release" .Release "Template" .Template "withoutPeople" .Values.passless.reloadRules -}}
 {{- include "passless-raa.config" $context }}
 {{ include "passless-raa.gatewayConfig" $context }}
 {{- end }}
@@ -530,6 +533,10 @@ max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}
 max_sessions = {{ int $v.gateway.maxSessions }}
 allowed_origins = {{ toJson $v.gateway.allowedOrigins }}
 trusted_proxies = {{ toJson $v.gateway.trustedProxies }}
+reload_on_change = {{ $v.passless.reloadRules }}
+{{- if and .restartId $v.passless.reloadRules }}
+restart_id = {{ toJson .restartId }}
+{{- end }}
 allow_private = {{ toJson $v.gateway.allowPrivate }}
 {{- range $v.workloadIdentity }}
 
@@ -541,6 +548,7 @@ sole_audience = true
 {{- with .jwksUrl }}
 jwks_url = {{ toJson . }}
 {{- end }}
+{{- if not $.withoutPeople }}
 {{- range .blocked }}
 
 [[oidc.users]]
@@ -548,6 +556,7 @@ subject = {{ toJson . }}
 blocked = true
 {{- end }}
 {{- include "passless-raa.claimRulesConfig" .rules }}
+{{- end }}
 {{- end }}
 {{- if $v.oidc.enabled }}
 
@@ -569,12 +578,16 @@ required_scopes = {{ toJson $v.oidc.requiredScopes }}
 jwks_url = {{ toJson . }}
 {{- end }}
 unlock_store = {{ $v.vault.enabled }}
+{{- if not .withoutPeople }}
 {{- range $v.users }}
 {{- if .subject }}
 
 [[oidc.users]]
 subject = {{ toJson .subject }}
 profile = {{ toJson .name }}
+{{- if .blocked }}
+blocked = true
+{{- end }}
 {{- end }}
 {{- end }}
 {{- range $v.oidc.blocked }}
@@ -584,6 +597,7 @@ subject = {{ toJson . }}
 blocked = true
 {{- end }}
 {{- include "passless-raa.claimRulesConfig" $v.oidc.rules }}
+{{- end }}
 {{- end }}
 {{- if $v.sync.enabled }}
 

@@ -6,11 +6,13 @@
 //! revoked token stops working without a restart.
 
 use crate::allowlist::McpServer;
+use crate::rules::Claims;
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -81,7 +83,7 @@ pub struct TokenFile {
 }
 
 /// Who authenticated a request, as the server keeps it. A session belongs to an equal principal.
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone)]
 pub struct Principal {
     /// A static token's ID, or `oidc:<issuer name>:<subject>` (a token ID has no `:`).
     pub token_id: String,
@@ -91,9 +93,33 @@ pub struct Principal {
     pub credential: Credential,
     /// The number of the claim rule that chose the profile, for the log.
     pub rule: Option<usize>,
+    /// Of the token that this is from, if a provider signed it.
+    pub claims: TokenClaims,
 }
 
-/// Without the rule: if a new token matches another one with the same profile, the user keeps their session.
+/// The verified claims of a token, to look at its user again when the configuration changed. They can hold
+/// personal data, and are never written anywhere.
+#[derive(Clone, Default)]
+pub struct TokenClaims(Option<Arc<Claims>>);
+
+impl TokenClaims {
+    pub fn new(claims: Claims) -> Self {
+        Self(Some(Arc::new(claims)))
+    }
+
+    pub fn get(&self) -> Option<&Claims> {
+        self.0.as_deref()
+    }
+}
+
+impl std::fmt::Debug for TokenClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+/// Without the rule: if a new token matches another one with the same profile, the user keeps their session. Nor
+/// with the claims, which differ from token to token.
 impl PartialEq for Principal {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -102,6 +128,7 @@ impl PartialEq for Principal {
             server,
             credential,
             rule: _,
+            claims: _,
         } = self;
         *token_id == other.token_id
             && *profile == other.profile
@@ -109,6 +136,8 @@ impl PartialEq for Principal {
             && *credential == other.credential
     }
 }
+
+impl Eq for Principal {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -276,6 +305,7 @@ impl TokenFile {
                 sha256: entry.sha256.clone(),
             },
             rule: None,
+            claims: TokenClaims::default(),
         })
     }
 
@@ -408,6 +438,7 @@ mod tests {
                 unlock_store: false,
             },
             rule: Some(1),
+            claims: TokenClaims::default(),
         };
         let with = |change: fn(&mut Principal)| {
             let mut other = one.clone();

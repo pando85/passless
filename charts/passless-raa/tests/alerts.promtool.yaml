@@ -100,6 +100,21 @@ tests:
         eval_time: 8m
         exp_samples: [{labels: '{alertname="PasslessConfigRefused", pod="a"}', value: 1}]
 
+  - name: the gateway refuses its file, in one pod alone and in one together with the daemon
+    interval: 1m
+    input_series:
+      - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x20}
+      - {series: 'passless_config_applied{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x20}
+      - {series: 'raa_gateway_config_applied{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1 1 0x18}
+      - {series: 'passless_config_applied{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1 1 0x18}
+      - {series: 'raa_gateway_config_applied{job="passless-raa-metrics", namespace="raa", pod="b"}', values: 1 1 0x18}
+    promql_expr_test:
+      - expr: count by (alertname, pod) (ALERTS{alertstate="firing"})
+        eval_time: 8m
+        exp_samples:
+          - {labels: '{alertname="PasslessConfigRefused", pod="a"}', value: 1}
+          - {labels: '{alertname="PasslessConfigRefused", pod="b"}', value: 1}
+
   - name: audit records are deleted once, by the gateway of one pod and the daemon of the other
     interval: 1m
     input_series:
