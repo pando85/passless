@@ -2010,7 +2010,7 @@ fn a_browser_gets_out_through_its_proxy_only() {
         "169.254.169.254",
     ] {
         browser.tell(&format!("socks {host} {port}"));
-        assert_eq!(browser.hear().as_deref(), Some("2 "), "{host}");
+        assert_eq!(browser.hear().as_deref(), Some("4 "), "{host}");
     }
     browser.tell(&format!("socks unknown.test {port}"));
     browser.hears("4 ");

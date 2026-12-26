@@ -87,8 +87,10 @@ async function main() {
   // Links and redirects of the page itself.
   for (const url of [`${SITE}/redirect?to=https://private.test:8443/`, `${SITE}/redirect?to=http://private.test:8080/`]) {
     const text = await open(url);
-    check(/ERR_|error/i.test(text) && !/here/.test(text), `${url} opens nothing`);
+    log(text.split('\n').slice(0, 6).join(' | '));
+    check(/can't be reached from the browser's network/.test(text), `${url} opens nothing, and the agent learns why`);
   }
+  check(/can't be reached from the browser's network/.test(await open('https://unknown.test/')), 'a name that does not exist gets the same answer');
   check(await reached() === 'nothing', 'nothing came to the private address');
 
   // That is the proxy's work: the container has a way there.

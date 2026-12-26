@@ -82,6 +82,7 @@ pub(super) fn run(
     let (reader, writer) = slot_link::split(link).map_err(failed)?;
     let writer = Arc::new(writer);
     let (listener, snapshots) = answer_daemon(reader, writer.clone(), keeper.clone())?;
+    tools.has_slot_proxy = true;
     if kind == McpAdapterKind::Playwright {
         tools.snapshots = Some(Arc::new(SlotSnapshots {
             writer: writer.clone(),

@@ -180,8 +180,10 @@ enum Refusal {
 impl From<Refusal> for Reply {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Address => Reply::NotAllowed,
-            Refusal::NoName | Refusal::NoAnswer | Refusal::Unreachable => Reply::HostUnreachable,
+            // All the same: a page must not learn which names lead to a private network.
+            Refusal::Address | Refusal::NoName | Refusal::NoAnswer | Refusal::Unreachable => {
+                Reply::HostUnreachable
+            }
             Refusal::Closed => Reply::ConnectionRefused,
         }
     }
@@ -216,8 +218,8 @@ impl Log {
             return None;
         }
         let line = format!(
-            "raa-browser: the browser's proxy refused {} connections to private or blocked addresses, and {} \
-             because DNS did not answer",
+            "raa-browser: the browser's proxy refused {} connections to private or blocked addresses (if browsers \
+             need such sites, list them in `allow_private`), and {} because DNS did not answer",
             self.refused, self.no_answer
         );
         *self = Self {

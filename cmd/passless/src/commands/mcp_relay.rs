@@ -93,6 +93,12 @@ pub trait ScrapeTool: Send + Sync + 'static {
     fn scrape(&self, arguments: &Value) -> Result<String, String>;
 }
 
+/// How Chromium's errors begin when the proxy of a slot gives it no connection.
+const PROXY_ERROR: &str = "ERR_SOCKS_CONNECTION_";
+/// The same for every reason: an agent must not learn which names lead to a private network.
+const UNREACHABLE: &str = "The address of this site can't be reached from the browser's network. The site may not \
+    exist or not answer, or the operator does not let browsers open it.";
+
 /// Reads the snapshots of a Playwright MCP that runs where its client cannot open its files.
 pub trait Snapshots: Send + Sync + 'static {
     /// The content of the snapshot with this stamp (`passless_core::slot::snapshot_file`).
@@ -108,6 +114,8 @@ pub struct Tools {
     pub scrape: Option<Arc<dyn ScrapeTool>>,
     /// Puts the content of a snapshot in the place of its link.
     pub snapshots: Option<Arc<dyn Snapshots>>,
+    /// The browser has the proxy of a slot: explain its errors.
+    pub has_slot_proxy: bool,
 }
 
 impl Tools {
@@ -395,6 +403,18 @@ impl Relay {
     /// A server line that links to a snapshot: the same message with its content. One that answers a recorded
     /// `tools/list`: the same message with the tool appended. `None`: forward the line as it is.
     pub fn amend_server_line(&self, line: &[u8]) -> Option<Vec<u8>> {
+        if self.tools.has_slot_proxy
+            && std::str::from_utf8(line).is_ok_and(|line| line.contains(PROXY_ERROR))
+        {
+            let mut message: Value = serde_json::from_slice(line).ok()?;
+            if let Some(content) = message["result"]["content"].as_array_mut() {
+                content.push(json!({ "type": "text", "text": UNREACHABLE }));
+            }
+            if let Some(snapshots) = &self.tools.snapshots {
+                inline_snapshot(&mut message, |stamp| snapshots.read(stamp));
+            }
+            return serde_json::to_vec(&message).ok();
+        }
         if let Some(snapshots) = &self.tools.snapshots
             && std::str::from_utf8(line).is_ok_and(|line| line.contains(SNAPSHOT_LINK))
         {
@@ -920,6 +940,7 @@ mod tests {
             access: Some(tool),
             scrape: None,
             snapshots: None,
+            has_slot_proxy: false,
         }
     }
 
@@ -960,6 +981,7 @@ mod tests {
             access: None,
             scrape: Some(Arc::new(FakeScrape)),
             snapshots: None,
+            has_slot_proxy: false,
         });
         assert_eq!(names(&scraping), ["own", SCRAPE_TOOL_NAME]);
         assert_eq!(
@@ -1202,6 +1224,44 @@ mod tests {
             serde_json::from_str::<Value>(&missing).unwrap()
         );
         assert_eq!(relay.amend_server_line(line("no link").as_bytes()), None);
+    }
+
+    #[test]
+    fn an_error_of_the_slots_proxy_is_explained_without_a_reason() {
+        let answer = |has_slot_proxy, text: &str| {
+            let relay = Relay::new(Tools {
+                has_slot_proxy,
+                ..Tools::default()
+            });
+            let content = json!([{ "type": "text", "text": text }]);
+            let line = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": content, "isError": true } });
+            let amended = relay.amend_server_line(line.to_string().as_bytes())?;
+            let amended: Value = serde_json::from_slice(&amended).unwrap();
+            assert_eq!(amended["result"]["content"][0]["text"], text);
+            assert_eq!(amended["result"]["isError"], true);
+            Some(
+                amended["result"]["content"][1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        let unknown = answer(
+            true,
+            "net::ERR_SOCKS_CONNECTION_HOST_UNREACHABLE at https://a.example/",
+        )
+        .unwrap();
+        assert!(
+            unknown.contains("can't be reached from the browser's network"),
+            "{unknown}"
+        );
+        let closed = answer(
+            true,
+            "net::ERR_SOCKS_CONNECTION_FAILED at https://a.example/",
+        );
+        assert_eq!(closed, Some(unknown));
+        assert_eq!(answer(true, "net::ERR_CERT_DATE_INVALID"), None);
+        assert_eq!(answer(false, "net::ERR_SOCKS_CONNECTION_FAILED"), None);
     }
 
     #[test]

@@ -24,7 +24,6 @@ pub enum Target {
 #[repr(u8)]
 pub enum Reply {
     Done = 0,
-    NotAllowed = 2,
     HostUnreachable = 4,
     ConnectionRefused = 5,
     UnknownCommand = 7,

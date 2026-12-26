@@ -296,7 +296,7 @@ sandbox already needs the unprivileged user namespaces that this takes, so it ad
   HTTP parser. SOCKS5 needs none, and one mechanism covers `http`, `https` and `ws`.
 - **The network policy stays**, for the pod as a whole.
 
-Not covered: what is sent to public addresses, and private sites in `allow_private`, which every user of the
+Not covered: what is sent to public addresses, also inside of DNS questions, and private sites in `allow_private`, which every user of the
 instance can open. A network whose only way out is an HTTP proxy of its own is not supported with slots: that proxy
 would resolve the names. Such an install stays in one container.
 

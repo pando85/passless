@@ -181,7 +181,6 @@ impl Setup {
 }
 
 const DONE: u8 = 0;
-const NOT_ALLOWED: u8 = 2;
 const UNREACHABLE: u8 = 4;
 const CLOSED: u8 = 5;
 
@@ -261,7 +260,7 @@ async fn private_addresses_are_refused_and_never_connected() {
         "64:ff9b::a00:1",
         "2002:a00:1::",
     ] {
-        assert_eq!(setup.code(host).await, NOT_ALLOWED, "{host}");
+        assert_eq!(setup.code(host).await, UNREACHABLE, "{host}");
     }
     assert!(setup.net.connected().is_empty());
 }
@@ -282,13 +281,13 @@ async fn the_operator_opens_private_sites_but_never_the_slot_itself() {
     for (host, code) in [
         ("wiki.corp.example", DONE),
         ("WIKI.corp.example.", DONE),
-        ("other.example", NOT_ALLOWED),
+        ("other.example", UNREACHABLE),
         ("10.0.5.5", DONE),
-        ("10.0.0.9", NOT_ALLOWED),
-        ("::ffff:10.0.0.9", NOT_ALLOWED),
-        ("own.wiki.corp.example", NOT_ALLOWED),
-        ("local.wiki.corp.example", NOT_ALLOWED),
-        ("10.9.0.1", NOT_ALLOWED),
+        ("10.0.0.9", UNREACHABLE),
+        ("::ffff:10.0.0.9", UNREACHABLE),
+        ("own.wiki.corp.example", UNREACHABLE),
+        ("local.wiki.corp.example", UNREACHABLE),
+        ("10.9.0.1", UNREACHABLE),
     ] {
         assert_eq!(setup.code(host).await, code, "{host}");
     }
@@ -303,7 +302,7 @@ async fn without_the_slots_own_addresses_nothing_opens() {
         ..Net::default()
     };
     let setup = start(net, Network::default(), limits()).await;
-    assert_eq!(setup.code("8.8.8.8").await, NOT_ALLOWED);
+    assert_eq!(setup.code("8.8.8.8").await, UNREACHABLE);
     assert!(setup.net.connected().is_empty());
 }
 
@@ -318,7 +317,7 @@ async fn it_connects_to_the_address_that_it_checked() {
     let net = Net::default().name("rebind.example", answers);
     let setup = start(net, Network::default(), limits()).await;
     assert_eq!(setup.code("rebind.example").await, DONE);
-    assert_eq!(setup.code("rebind.example").await, NOT_ALLOWED);
+    assert_eq!(setup.code("rebind.example").await, UNREACHABLE);
     assert_eq!(setup.code("rebind.example").await, DONE);
     assert_eq!(setup.net.connected(), ["8.8.8.8:443", "1.1.1.1:443"]);
 }
@@ -509,7 +508,11 @@ async fn the_log_counts_and_names_nothing() {
     assert_eq!(log.note(Refusal::Closed, quiet), None);
     assert_eq!(log.note(Refusal::NoName, quiet), None);
     let first = log.note(Refusal::Address, quiet).unwrap();
-    assert!(first.contains("refused 1 connections"), "{first}");
+    assert!(
+        first.contains("refused 1 connections to private"),
+        "{first}"
+    );
+    assert!(first.contains("`allow_private`"), "{first}");
     assert_eq!(log.note(Refusal::Address, quiet), None);
     assert_eq!(log.note(Refusal::NoAnswer, quiet), None);
     sleep(2 * quiet).await;

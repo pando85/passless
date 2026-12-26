@@ -305,10 +305,10 @@ What happens with each connection:
 flowchart TB
     a["CONNECT to a name or an address"] --> n{"A name?"}
     n -->|"yes"| d["Ask DNS once"] --> r{"Any answer<br/>within 6 s?"}
-    r -->|"no"| u["Refused: host unreachable"]
+    r -->|"no"| no
     r -->|"yes"| c
     n -->|"no"| c{"Is any address the slot's own,<br/>loopback or link-local?"}
-    c -->|"yes"| no["Refused: not allowed"]
+    c -->|"yes"| no["Refused, without a reason"]
     c -->|"no"| p{"Is any address private<br/>or in blocked_networks?"}
     p -->|"yes, and allow_private<br/>does not list it"| no
     p -->|"no, or it is listed"| ok["Connect to these addresses,<br/>without another question to DNS"]
@@ -327,9 +327,12 @@ flowchart TB
 - **The proxy cannot open the files of its session**, such as cookies: with the kernel's Landlock it gives up all but `/etc` and the
   system's libraries. A kernel without Landlock (older than 5.13, or without `landlock` in its `lsm` list) works too, and the
   launcher then logs a warning at its start. A proxy that was taken over could read those files there.
-- **It logs no site.** At most once a minute it writes how many connections it refused and how often DNS did not answer.
-- **What it does not do**: it does not limit what is sent to public addresses, and it cannot tell sites of `allow_private` apart by
-  user.
+- **It logs no site.** At most once a minute it writes to the slot's log how many connections to private or blocked addresses it
+  refused, and how often DNS did not answer. If sites of yours stopped working, look there, and list them in `allow_private`.
+- **An agent learns that a site can't be reached, and not why.** A private name, one that does not exist and one without an answer
+  look the same to it, so that no page can find out what there is on your network.
+- **What it does not do**: it does not limit what is sent to public addresses. A question to DNS is a way out too: a name such as
+  `secret.attacker.example` gets to the attacker's DNS server. And it cannot tell sites of `allow_private` apart by user.
 
 | Limit for each browser | Value | Over it |
 | --- | --- | --- |
