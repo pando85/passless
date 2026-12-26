@@ -304,7 +304,7 @@ What happens with each connection:
 ```mermaid
 flowchart TB
     a["CONNECT to a name or an address"] --> n{"A name?"}
-    n -->|"yes"| d["Ask DNS once"] --> r{"Any answer<br/>within 6 s?"}
+    n -->|"yes"| d["Ask DNS"] --> r{"Any answer<br/>within 6 s?"}
     r -->|"no"| no
     r -->|"yes"| c
     n -->|"no"| c{"Is any address the slot's own,<br/>loopback or link-local?"}
