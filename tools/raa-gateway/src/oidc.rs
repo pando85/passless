@@ -1034,16 +1034,18 @@ impl IssuerSettings {
             });
         }
         let assigned = match user {
-            Some(user) => Some((&user.profile, user.server, None)),
+            Some(user) => Some((&user.profile, user.server, None, None)),
             None if !self.usable(sub) => {
                 return Err(Refused::Unusable { principal, subject });
             }
             None => {
                 let decided = rules::first_match(&self.rules, claims);
-                decided.map(|(number, rule)| (&rule.profile, rule.server, Some(number)))
+                decided.map(|(number, rule)| {
+                    (&rule.profile, rule.server, Some(number), rule.max_sessions)
+                })
             }
         };
-        let Some((profile, server, rule)) = assigned else {
+        let Some((profile, server, rule, max_sessions)) = assigned else {
             return Err(Refused::Unassigned { principal, subject });
         };
         Ok(Principal {
@@ -1054,6 +1056,7 @@ impl IssuerSettings {
                 unlock_store: self.unlock_store,
             },
             rule,
+            max_sessions,
             claims: TokenClaims::default(),
         })
     }
@@ -2104,6 +2107,7 @@ mod tests {
             server: None,
             credential: Credential::Token { sha256: "x".into() },
             rule: None,
+            max_sessions: None,
             claims: TokenClaims::default(),
         };
         let kept = || [&alice, &dave, &token].map(|principal| running.keeps(principal));

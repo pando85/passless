@@ -111,6 +111,9 @@ shared = {{ .shared }}
 {{- with .server }}
 server = {{ toJson . }}
 {{- end }}
+{{- with .maxSessions }}
+max_sessions = {{ int . }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -123,6 +126,9 @@ several entries may lead to the same profile and one of them may have its rules.
 {{- $shared := list -}}
 {{- $claimRules := include "passless-raa.claimRules" . | fromJsonArray -}}
 {{- range $entry := $claimRules -}}
+{{- if gt (int (.maxSessions | default 0)) (int $.Values.gateway.maxSessionsPerUser) -}}
+{{- fail (printf "the claim rule for %q: maxSessions is over gateway.maxSessionsPerUser, which is the most" .name) -}}
+{{- end -}}
 {{- if not (has $entry.name $shared) -}}
 {{- $shared = append $shared $entry.name -}}
 {{- $rules := list -}}
@@ -530,6 +536,7 @@ audit_max_bytes = {{ int64 $v.audit.gatewayMaxBytes }}
 server = {{ toJson $v.gateway.server }}
 idle_timeout = {{ int $v.gateway.idleTimeout }}
 max_sessions_per_token = {{ int $v.gateway.maxSessionsPerUser }}
+max_session_starts_per_hour = {{ int $v.gateway.maxSessionStartsPerHour }}
 max_sessions = {{ int $v.gateway.maxSessions }}
 allowed_origins = {{ toJson $v.gateway.allowedOrigins }}
 trusted_proxies = {{ toJson $v.gateway.trustedProxies }}

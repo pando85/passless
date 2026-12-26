@@ -31,6 +31,7 @@ use raa_gateway::peer::{
 };
 use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
+use raa_gateway::starts::Starts;
 use raa_gateway::token::{Credential, Principal, TokenClaims, TokenFile};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -353,6 +354,7 @@ impl Group {
             server: McpServer::Playwright,
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 4,
+            starts: Starts::default(),
             replace_after: REPLACE_AFTER,
             start_limit: START_LIMIT,
             max_sessions: options.max_sessions.unwrap_or(32),
@@ -440,6 +442,7 @@ fn principal(user: &str) -> Principal {
             sha256: String::new(),
         },
         rule: None,
+        max_sessions: None,
         claims: TokenClaims::default(),
     }
 }
@@ -1628,6 +1631,13 @@ async fn a_new_session_goes_on_only_to_who_may_take_it() {
             refusal("user_limit"),
             429,
             "too many sessions",
+        ),
+        ("start_limit", refusal("start_limit"), 429, "new sessions"),
+        (
+            "start_limit_failed",
+            refusal("start_limit_failed"),
+            503,
+            "could not be started",
         ),
         (
             "store_closed",

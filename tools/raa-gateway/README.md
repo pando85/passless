@@ -59,6 +59,7 @@ metrics_listen = "127.0.0.1:9090"  # Prometheus metrics at /metrics, without a t
 server = "playwright"            # or "chrome-devtools"; a token's own `server` wins
 idle_timeout = 900
 max_sessions_per_token = 4       # over it: the longest idle one is replaced
+max_session_starts_per_hour = 0  # for each token, after 20 in a row; over it: 429. 0: no limit
 max_sessions = 32                # all tokens together; over it: 503
 max_connections = 416            # see "Connections"; without it, what the open files allow
 allowed_origins = ["https://claude.ai"]
@@ -185,6 +186,17 @@ at least one higher: over it, sessions and their browser calls are refused, and 
 of tools for [clients without sessions](#clients-without-sessions). If `max_sessions` is below 4, it is the
 default here too: with a higher value, a client that exited without `DELETE` finds the gateway full (503) until
 `idle_timeout`.
+
+**New sessions can be limited too,** with `max_session_starts_per_hour`: each costs a login to the user's store, a browser and
+lines in the audits. A token or user may start 20 in a row, then as many an hour as you say. All of a user's agents count
+together, and so does a start that fails or replaces a session. Sessions that are open go on. Over the limit:
+
+- **429** with `Retry-After`, and `start_limit` in the audit. An agent without sessions reads in how many seconds to try again.
+- **503** instead if the user's last start failed, for example while Vault was down: clients try again by themselves after 503,
+  but not all of them after 429. With 60 an hour, a user with four agents has them all back four minutes after the outage.
+- With several gateways, each counts the sessions that it opens.
+
+A [rule](../../docs/raa/oidc.md#one-profile-for-a-group) can give each of its users fewer sessions at a time, with `max_sessions`.
 
 `Mcp-Session-Id` is an opaque handle of 22 characters. It is a name, not a credential: each request also needs the
 token that opened the session, or a newer access token of the same user. One that ended, never existed or belongs to

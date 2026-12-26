@@ -31,6 +31,7 @@ use raa_gateway::refusals::WINDOW;
 use raa_gateway::server::{REPLACE_AFTER, START_LIMIT, ServeConfig, serve};
 use raa_gateway::session::Wrapper;
 use raa_gateway::share;
+use raa_gateway::starts::Starts;
 use raa_gateway::token::TokenFile;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,6 +46,8 @@ const NOT_STARTED: &str =
 mod follow;
 #[path = "stateless/mod.rs"]
 mod requests;
+#[path = "gateway/starts.rs"]
+mod starts;
 #[path = "gateway/stateless.rs"]
 mod stateless;
 
@@ -223,6 +226,7 @@ fn with_fake_tools() -> Allowlists {
 struct Options {
     idle_timeout: Duration,
     max_sessions_per_token: usize,
+    starts_per_hour: u32,
     replace_after: Duration,
     start_limit: Duration,
     max_sessions: usize,
@@ -247,6 +251,7 @@ impl Default for Options {
         Self {
             idle_timeout: Duration::from_secs(600),
             max_sessions_per_token: 1,
+            starts_per_hour: 0,
             replace_after: REPLACE_AFTER,
             start_limit: START_LIMIT,
             max_sessions: 32,
@@ -368,6 +373,7 @@ impl Gateway {
             server: options.server,
             idle_timeout: options.idle_timeout,
             max_sessions_per_token: options.max_sessions_per_token,
+            starts: Starts::new(options.starts_per_hour),
             replace_after: options.replace_after,
             start_limit: options.start_limit,
             max_sessions: options.max_sessions,

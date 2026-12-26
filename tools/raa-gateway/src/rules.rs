@@ -46,6 +46,9 @@ pub struct RuleSettings {
     pub shared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<McpServer>,
+    /// Live sessions of each user, if fewer than `max_sessions_per_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<usize>,
 }
 
 /// The values of a claim that a rule accepts.
@@ -650,6 +653,7 @@ mod tests {
                     profile: format!("p{index}"),
                     shared: true,
                     server: None,
+                    max_sessions: None,
                 });
             }
             let claims = object(&mut rng, 2);

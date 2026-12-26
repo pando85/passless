@@ -235,6 +235,7 @@ mod tests {
                 unlock_store: false,
             },
             rule: Some(1),
+            max_sessions: None,
             claims: TokenClaims::default(),
         };
         assert_eq!(

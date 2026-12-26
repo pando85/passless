@@ -298,6 +298,7 @@ mod tests {
             server: None,
             credential: Credential::Oidc { unlock_store: true },
             rule: None,
+            max_sessions: None,
             claims: TokenClaims::default(),
         }
     }
