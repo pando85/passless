@@ -105,6 +105,20 @@
       groupName: 'RAA Caddy image',
     },
     {
+      // The RAA image in compose files is a variable default (${RAA_IMAGE:-...}); operators choose
+      // its tag. Smoke tests build locally and override RAA_IMAGE. Skip it to avoid spurious PRs.
+      matchManagers: [
+        'docker-compose',
+      ],
+      matchFileNames: [
+        'contrib/raa/compose*.yaml',
+      ],
+      matchPackageNames: [
+        'ghcr.io/pando85/passless-raa',
+      ],
+      enabled: false,
+    },
+    {
       // RAA image: the preinstalled MCP servers, exact versions with a lock file that is refreshed
       // too. @playwright/mcp pins playwright-core, and the image installs the Chromium revision of
       // that playwright-core: bumping @playwright/mcp updates the browser as well. The PR's RAA
