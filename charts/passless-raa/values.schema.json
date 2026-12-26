@@ -856,6 +856,12 @@
             }
           ],
           "description": "MiB that the daemon's audit log may take before its oldest records are deleted; 0: no limit."
+        },
+        "userMibPerDay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024,
+          "description": "MiB that each user may write into the daemon's audit log in a day; 0: any amount."
         }
       }
     },

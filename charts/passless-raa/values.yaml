@@ -257,7 +257,8 @@ passless:
   ## MiB that the profile of each browser may take, with its cache and what websites store in it. A browser that takes more
   ## is ended, and its agent is told why.
   browserProfileMib: 128
-  ## TOML added to config.toml
+  ## TOML added to config.toml. [agents.limits] and [agents.quota] here replace those of the chart: 2 sign-ins at the same
+  ## moment for each session, and audit.userMibPerDay
   extraConfig: ""
 
 ## Use your own ConfigMap with the keys config.toml and gateway.toml instead of the generated one. The
@@ -283,8 +284,11 @@ audit:
   gatewayMaxBytes: 52428800
   ## MiB that the daemon's audit log may take, 16 or more. Then the oldest records are deleted, and a record says which.
   ## 0: no limit. Nothing is signed when the volume is full, so give `persistence.size` room for both logs and the passkeys.
-  ## A user with many requests can push out older records of others: only what `stdout` sends elsewhere is safe from that.
   daemonMaxMib: 512
+  ## MiB of these that each user may write in a day: 8 are about 4000 sign-ins. A user over it gets no new session, browser
+  ## or sign-in until some is free again, about 160 sign-ins an hour. So nobody can push out the records of the others.
+  ## 0: any amount.
+  userMibPerDay: 8
 
 ## Prometheus metrics, at /metrics on port 9090 of the pod: sessions, refused requests, durations. They name no
 ## user or site, and need no token, so the port has a Service of its own (<name>-metrics) that `service`,

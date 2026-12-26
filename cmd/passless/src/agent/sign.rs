@@ -3575,6 +3575,7 @@ pub(crate) mod tests {
                 escalation_timeout: None,
                 escalation_cooldown: 600,
                 browser_profile_mib: 512,
+                quota: Default::default(),
                 audit_max_mib: 0,
                 reload_on_change: false,
                 restart_id: None,
@@ -4104,13 +4105,14 @@ pub(crate) mod tests {
         use super::*;
 
         use crate::agent::audit::AuditGate;
-        use crate::agent::audit_events::EscalationDenyCause;
+        use crate::agent::audit_events::{AuditEventClass, EscalationDenyCause};
         use crate::agent::escalation::test_support::{self, ScriptedPrompter};
         use crate::agent::escalation::{EscalationService, PromptEvent};
         use crate::agent::grant::GrantRequestParams;
         use crate::agent::granted_rules::GrantedRulesStore;
         use crate::agent::identity;
         use crate::agent::policy_engine::PolicyRuntime;
+        use crate::agent::quota::Owner;
         use crate::agent::register::tests::register_with_backup;
         use crate::agent::sign_ins::Progress;
         use crate::storage::CredentialStorage;
@@ -4128,7 +4130,7 @@ pub(crate) mod tests {
         };
 
         use std::sync::{Arc, Mutex};
-        use std::time::Duration;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
         const FRAME_MAGIC: u32 = 0x41554449;
         const HEADER_SIZE: usize = 88;
@@ -6129,6 +6131,28 @@ pub(crate) mod tests {
             let result = f.sign_ins.take(&owner, "example.com");
             assert_eq!(result, Some(Some(refused)));
             assert_eq!(f.reasons(), vec!["action_not_allowed"]);
+        }
+
+        #[test]
+        fn an_awaited_sign_in_over_the_quota_says_so() {
+            let f = AuditTestFixture::default_allow();
+            let (ctx, owner) = awaiting_ctx(&f);
+            let quota = f.audit_gate.quota();
+            quota.set(1);
+            let user = Owner::new(&f.profile_id, ctx.session.external_principal());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            quota.charge(
+                user,
+                None,
+                AuditEventClass::User,
+                2 << 20,
+                now.as_millis() as u64,
+            );
+            f.make_handler().sign(&ctx, &f.make_req()).unwrap_err();
+            let refused = Progress::Refused(PolicyDenyReason::QuotaReached);
+            let result = f.sign_ins.take(&owner, "example.com");
+            assert_eq!(result, Some(Some(refused)));
+            assert_eq!(f.key_provider.sign_calls(), 0);
         }
 
         #[test]

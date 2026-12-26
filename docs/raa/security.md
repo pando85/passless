@@ -210,9 +210,14 @@ flowchart LR
     r --> o
 ```
 
-**Only collected logs are safe from a user who floods them.** Requests are not limited for each user yet, so whoever has a
-token can push out all older records, their own and those of others. The newest record about a deletion still says how many were
-deleted of whom, since the first one, but the records are gone. Turn on [standard output](#the-audit-on-standard-output) and collect it elsewhere to keep them.
+**In the daemon's audit, one user cannot push out the records of the others.** Each may write 8 MiB a day (`audit_mib_per_day`),
+about 4000 sign-ins. Whoever has used that up begins nothing new until some is free again, and [a record says
+so](../agents/audit.md#a-quota-for-each-user). In your own `config.toml` this is off until you set it.
+
+**Only collected logs keep everything.** The gateway's log has a line for each request, and no such quota: a user with very many
+requests pushes out older lines, their own and those of others. The daemon's older records go in time too. The newest record about
+a deletion says how many were deleted of whom, since the first one. To keep all of them, turn on [standard
+output](#the-audit-on-standard-output) and collect it elsewhere.
 
 **When the volume is full**, nothing is signed any more. The daemon first deletes its oldest file, also below its limit,
 and tries again, but only twice in 24 hours. Once it has stopped, make room and restart it. So watch the free space: both

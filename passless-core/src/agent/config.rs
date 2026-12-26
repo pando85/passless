@@ -70,6 +70,8 @@ fn default_max_granted_rules() -> u16 {
     DEFAULT_MAX_GRANTED_RULES
 }
 
+/// The largest `agents.quota.audit_mib_per_day`.
+const MAX_AUDIT_MIB_PER_DAY: u32 = 1024;
 /// Default `agents.browser_profile_mib`.
 const DEFAULT_BROWSER_PROFILE_MIB: u32 = 512;
 /// Smallest and largest `agents.browser_profile_mib`: less than the smallest is not enough for large
@@ -1620,6 +1622,10 @@ pub struct AgentConfig {
     #[serde(default = "default_browser_profile_mib")]
     pub browser_profile_mib: u32,
 
+    /// What each user may use up in a day.
+    #[serde(default)]
+    pub quota: AgentQuota,
+
     /// A Firecrawl server that may read pages with the sessions of the managed browser. Set, it
     /// gives `passless agent mcp playwright` the `passless_scrape` tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1799,6 +1805,27 @@ impl AgentRequestLimits {
     }
 }
 
+/// What each user may use up in a day. A user is whom a gateway names, or else a profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[serde(deny_unknown_fields)]
+pub struct AgentQuota {
+    /// MiB of audit records. When they are used up, no session, browser, signature or sync begins until
+    /// some are free again, which happens evenly. 0: no limit.
+    #[serde(default)]
+    pub audit_mib_per_day: u32,
+}
+
+impl AgentQuota {
+    fn validate(&self) -> Result<()> {
+        if self.audit_mib_per_day > MAX_AUDIT_MIB_PER_DAY {
+            return Err(Error::Config(format!(
+                "agents.quota.audit_mib_per_day must be between 0 (no limit) and {MAX_AUDIT_MIB_PER_DAY}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -1816,6 +1843,7 @@ impl Default for AgentConfig {
             allow_automatic_human_path: false,
             browser_path: None,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -2153,6 +2181,7 @@ impl AgentConfig {
         }
 
         self.limits.validate()?;
+        self.quota.validate()?;
         if !BROWSER_PROFILE_MIB.contains(&self.browser_profile_mib) {
             return Err(Error::Config(format!(
                 "agents.browser_profile_mib must be between {} and {}",
@@ -2891,6 +2920,7 @@ mod tests {
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -2974,6 +3004,7 @@ product_id = 22136
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3184,6 +3215,7 @@ verbose = false
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3248,6 +3280,7 @@ verbose = false
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3302,6 +3335,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3329,6 +3363,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3388,6 +3423,7 @@ product_id = 2
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3581,6 +3617,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3655,6 +3692,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -3721,6 +3759,7 @@ backend_type = "local"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -4117,6 +4156,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -4242,6 +4282,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,
@@ -4304,6 +4345,7 @@ pin_path = "/var/lib/passless-agent/secure/pin"
             escalation_timeout: None,
             escalation_cooldown: 600,
             browser_profile_mib: DEFAULT_BROWSER_PROFILE_MIB,
+            quota: Default::default(),
             audit_max_mib: 0,
             reload_on_change: false,
             restart_id: None,

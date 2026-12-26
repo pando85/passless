@@ -72,6 +72,18 @@ pub struct DaemonMetrics {
     /// Profiles that a refused file no longer has, and whose agents still have access; absent as above.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed_with_access: Option<u64>,
+    /// What users could not begin, or what was not written, because of `[agents.quota]`.
+    pub quota_refusals: BTreeMap<Quota, u64>,
+}
+
+/// A quota that a user can use up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quota {
+    /// `agents.quota.audit_mib_per_day`: nothing new begins.
+    Audit,
+    /// The part of it that refusals may take: more are only counted.
+    AuditRefusals,
 }
 
 /// The browsers that run now.
@@ -218,6 +230,7 @@ macro_rules! display_as_serialized {
 
 display_as_serialized!(
     CeremonyAction,
+    Quota,
     OperationResult,
     StorageOperation,
     StorageResult,
@@ -297,6 +310,10 @@ impl Metrics {
 
     pub fn browser_over_limit(&self) {
         self.update(|metrics| metrics.browsers_over_limit += 1);
+    }
+
+    pub fn quota_refusal(&self, quota: Quota) {
+        self.update(|metrics| *metrics.quota_refusals.entry(quota).or_default() += 1);
     }
 
     pub fn audit_deleted(&self, reason: AuditDeleteReason, records: u64) {

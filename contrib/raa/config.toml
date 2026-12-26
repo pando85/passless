@@ -29,6 +29,11 @@ browser_profile_mib = 128
 # Profiles allowed to create passkeys in the store above (needed by any `register = "allow"`).
 # acknowledge_same_user_registration = ["remote"]
 
+# MiB of audit records that each user may write in a day, about 4000 sign-ins. Whoever has used them up begins nothing new
+# until some is free again. A user is a gateway token, or somebody who signed in with OIDC. 0: any amount.
+[agents.quota]
+audit_mib_per_day = 8
+
 # Let agents read signed-in pages as Markdown through Firecrawl (compose.firecrawl.yaml,
 # docs/raa/firecrawl.md). It receives the session cookies of the sites listed here:
 # [agents.firecrawl]

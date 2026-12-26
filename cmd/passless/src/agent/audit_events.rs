@@ -8,7 +8,7 @@ use passless_core::agent::{
     BrowserLeaseId, CredentialRef, ExternalPrincipal, GrantId, IntentId, PrincipalSessionId,
     ProfileId, SessionEndReason,
 };
-use passless_core::metrics::{AuditDeleteReason, OperationResult};
+use passless_core::metrics::{AuditDeleteReason, OperationResult, Quota};
 use passless_core::sync::{PutResult, SyncError};
 
 use super::grant::{CeremonyId, GrantRequestId};
@@ -54,12 +54,13 @@ use super::prompt::{PromptAction, PromptErrorKind, PromptMode};
 ///   the daemon delete.
 /// - 13: new kind `browser_lease.relay`, written once for a pipe-mode browser, before the daemon serves it
 ///   to an MCP server.
+/// - 14: `quota.reached`, when a user has no more of `[agents.quota]`.
 ///
 /// A version is never used for two things, but versions may be released in another order than their
 /// numbers: 11 is taken by work that is not released yet. Nothing compares versions.
 ///
 /// Readers accept every version: fields added in a later version default when absent.
-pub const AUDIT_SCHEMA_VERSION: u32 = 13;
+pub const AUDIT_SCHEMA_VERSION: u32 = 14;
 
 /// ADR 0014 section 12: the fields every operation record carries. This is the single canonical
 /// list: `OperationRecord` serializes exactly these keys, and the field-presence tests check
@@ -422,6 +423,19 @@ impl AuditEvent {
         self.payload.kind_name()
     }
 
+    pub fn class(&self) -> AuditEventClass {
+        self.payload.class()
+    }
+
+    /// How many refusals this record tells of.
+    pub fn refusals(&self) -> u64 {
+        match &self.payload {
+            AuditPayload::PolicyDeny(meta) => meta.suppressed.unwrap_or(1),
+            AuditPayload::SyncRefused(meta) => 1 + meta.suppressed.unwrap_or(0),
+            _ => u64::from(self.class() == AuditEventClass::Refusal),
+        }
+    }
+
     /// The names of the fields of this record that hold agent-supplied text: `agent_note`, the
     /// note of a pre-request (schema 5), when the record has one. The export labels them so that
     /// a reader sees which words are the agent's, not the daemon's (ADR 0014 amendment section
@@ -698,6 +712,21 @@ pub enum AuditPayload {
     SyncDelete(SyncMeta<SyncDeleteResult>),
     #[serde(rename = "sync.refused")]
     SyncRefused(SyncRefusedMeta),
+
+    /// The user has no more of a quota.
+    #[serde(rename = "quota.reached")]
+    QuotaReached(QuotaReachedMeta),
+}
+
+/// Who causes a record, for the quota of the audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditEventClass {
+    /// The daemon or an administrator.
+    Daemon,
+    /// A user or their agent, who began something.
+    User,
+    /// Something was refused before it began, which a web page can cause too.
+    Refusal,
 }
 
 impl AuditPayload {
@@ -796,6 +825,25 @@ impl AuditPayload {
             Self::SyncPut(_) => "sync.put",
             Self::SyncDelete(_) => "sync.delete",
             Self::SyncRefused(_) => "sync.refused",
+            Self::QuotaReached(_) => "quota.reached",
+        }
+    }
+
+    fn class(&self) -> AuditEventClass {
+        let kind = self.kind_name();
+        match kind.split_once('.').map_or(kind, |(subject, _)| subject) {
+            "daemon" | "audit" | "admin" | "quota" | "profile" | "endpoint" => {
+                AuditEventClass::Daemon
+            }
+            _ => match self {
+                Self::PolicyDeny(_)
+                | Self::PolicyReplayServed(_)
+                | Self::PrincipalDeny(_)
+                | Self::TransportVersionSkew(_)
+                | Self::TransportPeerRefused(_)
+                | Self::SyncRefused(_) => AuditEventClass::Refusal,
+                _ => AuditEventClass::User,
+            },
         }
     }
 }
@@ -1371,7 +1419,7 @@ impl From<PolicyDenyReason> for OperationResult {
             | R::CredentialUnavailable
             | R::InternalFailure
             | R::Abandoned => Self::Error,
-            R::PreRequestRateLimited => Self::Busy,
+            R::PreRequestRateLimited | R::QuotaReached => Self::Busy,
             R::DefaultDeny
             | R::NotRequestable
             | R::PreRequestNotEnabled
@@ -1788,6 +1836,9 @@ pub enum PolicyDenyReason {
     /// (ADR 0015): no human can be asked, so it fails closed like `deny`. Refused before any
     /// prompt or session bus access; nothing was prompted.
     Headless,
+    /// The user has no more of `[agents.quota]`, so nothing new begins. Told to the agent; the audit has
+    /// `quota.reached` instead.
+    QuotaReached,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2210,6 +2261,17 @@ pub struct AdminProfileDisableFailedMeta {
     profile_id: ProfileId,
     reason: DisableRequestReason,
     error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaReachedMeta {
+    /// Of the user's last record.
+    profile_id: Option<ProfileId>,
+    quota: Quota,
+    /// How many times something was refused, or not written, since the record before.
+    refused: u64,
+    /// Seconds until the quota allows something again.
+    free_in: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3844,6 +3906,23 @@ impl AdminProfileDisableFailedBuilder {
     }
 }
 
+pub struct QuotaReachedBuilder(QuotaReachedMeta);
+
+impl QuotaReachedBuilder {
+    pub fn new(profile_id: Option<ProfileId>, quota: Quota, refused: u64, free_in: u64) -> Self {
+        Self(QuotaReachedMeta {
+            profile_id,
+            quota,
+            refused,
+            free_in,
+        })
+    }
+
+    pub fn build(self) -> AuditEvent {
+        AuditEvent::new(AuditPayload::QuotaReached(self.0))
+    }
+}
+
 pub struct AdminPolicyRecompileBuilder {
     profile_id: ProfileId,
     generation: u64,
@@ -4138,6 +4217,7 @@ mod tests {
             SyncRecorder::new(pid.clone(), Some(("example.com", b"id")))
                 .delete(SyncDeleteResult::Missing),
             SyncRecorder::new(pid.clone(), None).refused(SyncError::Expired, 2),
+            QuotaReachedBuilder::new(Some(pid.clone()), Quota::Audit, 1, 60).build(),
             DaemonStartBuilder::new(1234, BackendKind::Local).build(),
             DaemonStopBuilder::new(StopReason::GracefulShutdown, 3600).build(),
             ConfigReloadBuilder::new(1, 3).build(),
@@ -4434,10 +4514,7 @@ mod tests {
 
     #[test]
     fn test_schema_version_is_bumped_for_the_section_12_records() {
-        assert_eq!(
-            AUDIT_SCHEMA_VERSION, 13,
-            "`browser_lease.relay` records that an MCP server was given a pipe-mode browser"
-        );
+        assert_eq!(AUDIT_SCHEMA_VERSION, 14, "`quota.reached`");
     }
 
     fn external() -> ExternalPrincipal {
@@ -4776,6 +4853,7 @@ mod tests {
             (R::EscalationWaiterCap, OperationResult::Busy),
             (R::EscalationTrackingFull, OperationResult::Busy),
             (R::ReplayTableFull, OperationResult::Busy),
+            (R::QuotaReached, OperationResult::Busy),
             (R::EscalationDenied, OperationResult::Denied),
             (R::ActionNotAllowed, OperationResult::Denied),
             (R::OriginInvalid, OperationResult::Denied),
@@ -4916,12 +4994,12 @@ mod tests {
     #[test]
     fn test_all_event_kinds_constructible() {
         let events = all_test_events();
-        assert_eq!(events.len(), 71);
+        assert_eq!(events.len(), 72);
         let mut kinds = HashSet::new();
         for event in &events {
             kinds.insert(event.kind_name().to_string());
         }
-        assert_eq!(kinds.len(), 71, "duplicate kind names detected");
+        assert_eq!(kinds.len(), 72, "duplicate kind names detected");
     }
 
     #[test]
@@ -5173,6 +5251,7 @@ mod tests {
             "sync.put",
             "sync.delete",
             "sync.refused",
+            "quota.reached",
         ];
         let events = all_test_events();
         let mut actual_kinds: Vec<&str> = events.iter().map(|e| e.kind_name()).collect();

@@ -297,7 +297,7 @@ The result is one text item with `site`, `state`, a `message` that says what to 
 | `state` | Meaning |
 | --- | --- |
 | `passkey_used` | The daemon signed. The site may still refuse the sign-in, so the agent has to look at the page |
-| `policy_denied` | The rules, a limit or a person refused it, for exactly this name. `reason` has the name it has in the [audit log](audit.md) |
+| `policy_denied` | The rules, a limit or a person refused it, for exactly this name. `reason` has the name it has in the [audit log](audit.md), or is `quota_reached`: [the user has written too much into it](audit.md#a-quota-for-each-user) |
 | `failed` | Another error. `reason` is `navigation_failed`, a reason of the audit log such as `aborted`, or `internal_failure` for errors without one |
 | `waiting_for_approval` | Your answer to a prompt is missing. Call again with `open = false` |
 | `in_progress` | The daemon has not finished. Call again with `open = false` |

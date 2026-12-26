@@ -210,6 +210,29 @@ tests:
     set: {audit.daemonMaxMib: 0}
     asserts:
       - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_max_mib = 0\n'}
+  - it: Limits what each user may write into it, and the sign-ins of a session at once
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\n\n\[agents\.limits\]\nmax_requests_per_session = 2\n\n\[agents\.quota\]\naudit_mib_per_day = 8\n'}
+  - it: Limits it also without the value, as after an upgrade with old ones
+    set: {audit.userMibPerDay: null}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_mib_per_day = 8\n'}
+  - it: Lets each user write any amount
+    set: {audit.userMibPerDay: 0}
+    asserts:
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\naudit_mib_per_day = 0\n'}
+  - it: Leaves out the tables that the operator writes, which TOML allows only once
+    set:
+      passless.extraConfig: "[agents.limits]\nmax_requests_per_profile = 8\n\n [ agents.quota ]\naudit_mib_per_day = 16"
+    asserts:
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'max_requests_per_session|audit_mib_per_day = 8'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\n\[agents\.limits\]\nmax_requests_per_profile = 8\n\n *\[ agents\.quota \]\naudit_mib_per_day = 16'}
+  - it: Leaves out only what the operator writes
+    set:
+      passless.extraConfig: "[agents.limits]\nmax_requests_per_profile = 8"
+    asserts:
+      - notMatchRegex: {path: 'data["config.toml"]', pattern: 'max_requests_per_session'}
+      - matchRegex: {path: 'data["config.toml"]', pattern: '\n\[agents\.quota\]\naudit_mib_per_day = 8\n'}
   - it: lists the private sites that agents may open
     set:
       gateway.allowPrivate: [10.20.0.0/16, wiki.corp.example]

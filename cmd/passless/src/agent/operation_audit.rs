@@ -399,6 +399,12 @@ impl CeremonyAudit {
     /// exactly one terminal record. A failed write means no reservation: the caller must not use
     /// a key.
     pub fn reserve(&self, target: &AuditTarget) -> Result<(), ProtocolError> {
+        let principal = self.external_principal.as_ref();
+        if let Err(reached) = self.gate.begin(&self.profile_id, principal) {
+            self.count(OperationResult::Busy);
+            self.fail(PolicyDenyReason::QuotaReached);
+            return Err(reached.into());
+        }
         let event = {
             let state = self.state.borrow();
             let op = self.base(&state, &Self::snapshot(target));

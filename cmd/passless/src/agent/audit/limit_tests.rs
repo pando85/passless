@@ -2,7 +2,10 @@
 
 use super::*;
 
-use crate::agent::audit_events::{BackendKind, DaemonStartBuilder, ProfileCreateBuilder};
+use crate::agent::audit_events::{
+    AuditAction, BackendKind, DaemonStartBuilder, PolicyDenyBuilder, PolicyDenyReason,
+    ProfileCreateBuilder,
+};
 use crate::agent::audit_lines::{CollectedLines, LinesReport};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +40,7 @@ fn start_event() -> AuditEvent {
 }
 
 fn open(dir: &Path, max_bytes: Option<u64>) -> Result<AuditGate, AuditError> {
-    AuditGate::open_with(dir, None, max_bytes)
+    AuditGate::open_with(dir, None, max_bytes, 0)
 }
 
 fn open_with(dir: &Path, faults: impl FaultInjector + 'static) -> Result<AuditGate, AuditError> {
@@ -96,7 +99,7 @@ impl Output {
     fn open(&self, dir: &Path) -> AuditGate {
         let stdout =
             AuditStdout::with_output("daemon", "pod".into(), self.clone(), 1 << 20).unwrap();
-        AuditGate::open_with(dir, Some(stdout), Some(LIMIT)).unwrap()
+        AuditGate::open_with(dir, Some(stdout), Some(LIMIT), 0).unwrap()
     }
 
     fn lines(&self) -> Vec<Value> {
@@ -965,4 +968,81 @@ fn a_disk_that_is_really_full() {
     let gate = open();
     gate.record(start_event()).unwrap();
     gate.verify_all().unwrap();
+}
+
+/// A quota of 1 MiB.
+fn open_with_quota(dir: &Path) -> AuditGate {
+    AuditGate::open_with(dir, None, None, 1).unwrap()
+}
+
+fn refusal(user: &ExternalPrincipal, suppressed: Option<u64>) -> AuditEvent {
+    // Long, so that the test needs few of them.
+    let rp_id = format!("{}.example", "a".repeat(8000));
+    let profile = ProfileId::new("one").unwrap();
+    let reason = PolicyDenyReason::DefaultDeny;
+    let deny = PolicyDenyBuilder::new(profile, AuditAction::Authenticate, &rp_id, reason);
+    let deny = match suppressed {
+        Some(count) => deny.suppressed(count),
+        None => deny,
+    };
+    deny.build().attributed_to(Some(user))
+}
+
+#[test]
+fn refusals_over_their_part_of_the_quota_are_counted_also_after_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path().join("audit");
+    let profile = ProfileId::new("one").unwrap();
+    let [alice, bob] =
+        ["oidc:idp:alice", "oidc:idp:bob"].map(|user| ExternalPrincipal::new(user).unwrap());
+    let refusals = |user: &str| {
+        let events = test_support::read_audit_events(&dir);
+        let of_user = events
+            .iter()
+            .filter(|event| event["external_principal"] == user);
+        of_user
+            .filter(|event| event["kind"] == "policy.deny")
+            .count()
+    };
+    let gate = open_with_quota(&dir);
+    for _ in 0..60 {
+        gate.record(refusal(&alice, None)).unwrap();
+    }
+    let written = refusals(alice.as_str());
+    assert!((28..=33).contains(&written), "a quarter: {written}");
+    gate.record(refusal(&alice, Some(1000))).unwrap();
+    gate.record(refusal(&bob, None)).unwrap();
+    assert_eq!(refusals(bob.as_str()), 1, "only hers");
+    gate.begin(&profile, Some(&alice)).unwrap();
+    gate.write_due_quotas(true);
+    drop(gate);
+
+    let events = test_support::read_audit_events(&dir);
+    let reached: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "quota.reached")
+        .collect();
+    let count = |event: &Value| event["refused"].as_u64().unwrap();
+    assert_eq!(reached.len(), 2);
+    assert_eq!(count(reached[0]), 1);
+    assert_eq!(count(reached[1]), 60 - written as u64 - 1 + 1000);
+    assert_eq!(reached[0]["quota"], "audit_refusals");
+    assert_eq!(reached[0]["external_principal"], alice.as_str());
+
+    let gate = open_with_quota(&dir);
+    gate.record(refusal(&alice, None)).unwrap();
+    assert_eq!(
+        refusals(alice.as_str()),
+        written,
+        "it knows what was written before"
+    );
+    let report = gate.quota_report();
+    let users: Vec<_> = report.users.iter().map(|used| used.user.as_str()).collect();
+    assert_eq!(users, [alice.as_str(), bob.as_str()]);
+    drop(gate);
+    open(&dir, None)
+        .unwrap()
+        .record(refusal(&alice, None))
+        .unwrap();
+    assert_eq!(refusals(alice.as_str()), written + 1, "no quota");
 }

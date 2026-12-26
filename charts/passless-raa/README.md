@@ -346,7 +346,8 @@ the sizes (**an update needs room for twice the pods**), what users notice, and 
 
 - **The audit** is in files on the volume. The gateway's takes up to 200 MiB (`audit.gatewayMaxBytes`), more for a
   while if it was larger before an upgrade; the daemon's up to 512 MiB (`audit.daemonMaxMib`). Then the oldest
-  records are deleted, and a new one says which and whose. One busy user can still push out those of the others.
+  records are deleted, and a new one says which and whose. Each user may write 8 MiB of the latter a day (`audit.userMibPerDay`), about 4000 sign-ins. Whoever
+  has used them up begins nothing new until some is free again, and `passless agent-admin quota` in the pod shows it.
   A full volume stops every sign-in: watch its free space.
   `audit.stdout: true` also writes both to the pod's standard output for your log collector, which you want to
   keep every line, and without `persistence`. It names users and the sites they sign in to, so it is off by default
