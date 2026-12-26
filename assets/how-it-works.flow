@@ -1,0 +1,41 @@
+title: How Passless signs you and your AI agents in
+desc: You use your own browser, and Passless signs in after your click or PIN. An AI agent drives a browser that
+desc: Passless starts, and your rule for the site decides: allow signs in, ask first asks you, deny refuses. The
+desc: passkeys stay with Passless, in pass, a TPM or encrypted files.
+
+height 436
+
+card you 10 82 154 72 person "You"
+card agent 10 212 154 72 agent "AI agent"
+card browser 224 82 206 72 browser "Your browser"
+card managed 224 212 206 72 browser "Its browser" "started by Passless"
+
+shell passless 510 12 296 412 "Passless"
+card confirm 530 82 256 72 - ""
+title 548 113 "You confirm"
+text 548 135 "with a click or your PIN"
+
+card rule 530 174 256 148 - ""
+title 548 203 "Your rule for this site"
+yes 548 217 84 "allow"
+text 646 234.5 "signs in"
+ask 548 249 84 "ask first"
+text 646 266.5 "you decide"
+no 548 281 84 "deny"
+text 646 298.5 "refused"
+
+dots 532 340 254
+icon key 566 382
+title 592 378 "Your passkeys"
+text 592 399 "pass, TPM or encrypted files"
+
+card site 872 128 120 132 - ""
+icon site 932 163
+title 932 207 "Website" middle
+tick 889 238 "Signed in"
+
+arrow you.right -> browser.left
+arrow agent.right -> managed.left "MCP" dx=-2 dy=-1
+arrow browser.right -> passless.left-100 "virtual|USB key" dy=-7
+arrow managed.right -> passless.left+30
+arrow passless.right-24 -> site.left

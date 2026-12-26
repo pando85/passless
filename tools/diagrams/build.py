@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draw the pictures of the documentation.
 
-Every docs/**/*.seq (sequence diagram) and docs/**/*.flow (boxes and arrows) becomes two pictures beside it:
+Every *.seq (sequence diagram) and *.flow (boxes and arrows) in docs/ and assets/ becomes two pictures beside it:
 <name>-light.svg and <name>-dark.svg. The formats are described in README.md, in this directory.
 
   tools/diagrams/build.py            write the pictures
@@ -18,9 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 WIDTH = 1000
 
 LIGHT = dict(INK="#16181d", MUTED="#59616e", PAPER="#ffffff", CARD="#ffffff", SHELL="#f5f6f8", LINE="#cfd4dc",
-             WIRE="#7b8494", NOTE="#e6e9ee", YESBG="#d9f5e3", YES="#13703a", NOBG="#fde0dd", NO="#b3261e")
+             WIRE="#7b8494", NOTE="#e6e9ee", YESBG="#d9f5e3", YES="#13703a", NOBG="#fde0dd", NO="#b3261e",
+             ASKBG="#ffebc2", ASK="#8a5200")
 DARK = dict(INK="#eef1f5", MUTED="#a3acb9", PAPER="#12151a", CARD="#1b2028", SHELL="#12161c", LINE="#3a424e",
-            WIRE="#8892a0", NOTE="#2a313c", YESBG="#143d26", YES="#6fe09a", NOBG="#4c1f1c", NO="#ff9c94")
+            WIRE="#8892a0", NOTE="#2a313c", YESBG="#143d26", YES="#6fe09a", NOBG="#4c1f1c", NO="#ff9c94",
+            ASKBG="#45310c", ASK="#ffc766")
 
 STYLE = """
     text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: INK; }
@@ -49,6 +51,12 @@ STYLE = """
     .yes { fill: YESBG; } .yes-t { fill: YES; }
     .no { fill: NOBG; } .no-t { fill: NO; }
   """
+# Only for the pictures that use them.
+RARE = {
+    "ask": "  .ask { fill: ASKBG; } .ask-t { fill: ASK; }\n  ",
+    "tick": "  .tick { fill: none; stroke: YES; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }\n  ",
+    "wire dots": "  .dots { stroke-dasharray: 1 6; }\n  ",
+}
 
 # Every icon is drawn around 0,0 and is about 32 units wide.
 ICONS = {
@@ -67,6 +75,7 @@ ICONS = {
     "key": '<circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/>',
     "page": '<path d="M-11-15h14l8 8v22h-22zM3-15v8h8M-5 0h10M-5 7h10"/>',
     "passless": '<path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/>',
+    "person": '<circle cx="0" cy="-9" r="7.5"/><path d="M-14 15c1-9 7-13 14-13s13 4 14 13"/>',
     "route": '<circle cx="-12" cy="0" r="4"/><circle cx="12" cy="-10" r="4"/><circle cx="12" cy="10" r="4"/>'
              '<path d="M-8 0h4c6 0 4-10 12-10M-4 0c6 0 4 10 12 10"/>',
     "site": '<circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/>',
@@ -182,8 +191,9 @@ class Picture:
             raise Problem(f"the header {name!r} is too long for its box")
 
     def svg(self, height, source, colours):
-        style = re.sub(r"\b(" + "|".join(colours) + r")\b", lambda m: colours[m[1]], STYLE)
         body = "\n".join(line for layer in self.layers.values() for line in layer)
+        style = STYLE + "".join(rule for css, rule in RARE.items() if f'class="{css}"' in body)
+        style = re.sub(r"\b(" + "|".join(colours) + r")\b", lambda m: colours[m[1]], style)
         return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {num(height)}" role="img" '
                 f'aria-labelledby="title desc">\n'
                 f'  <title id="title">{escape(self.title, quote=False)}</title>\n'
@@ -565,6 +575,23 @@ class Flow(Picture):
                     self.card(word, name, *map(float, (x, y, w, h)), icon, title, *sub)
                 elif word == "arrow":
                     self.arrow(*shlex.split(rest))
+                elif word == "icon":
+                    name, x, y = shlex.split(rest)
+                    self.icon(name, float(x), float(y))
+                elif word in ("title", "text"):
+                    x, y, text, *middle = shlex.split(rest)
+                    self.text(float(x), float(y), text, ("t" if word == "title" else "s") + (" m" if middle else ""))
+                elif word in ("yes", "ask", "no"):
+                    x, y, w, text = shlex.split(rest)
+                    self.rect(word, float(x), float(y), float(w), 25, 12.5)
+                    self.text(float(x) + float(w) / 2, float(y) + 17.5, text, f"chip {word}-t")
+                elif word == "tick":
+                    x, y, text = shlex.split(rest)
+                    self.path("tick", f"M{x} {num(float(y) - 5)}l4.5 4.5 8-9")
+                    self.text(float(x) + 51, float(y), text, "chip yes-t")
+                elif word == "dots":
+                    x, y, w = shlex.split(rest)
+                    self.path("wire dots", f"M{x} {y}h{w}")
                 elif word == "legend":
                     x, y, text = shlex.split(rest)
                     self.path("wire dash", f"M{x} {y}h34")
@@ -586,7 +613,7 @@ class Flow(Picture):
     def card(self, kind, name, x, y, w, h, icon, title, sub=""):
         self.rect("opt" if kind == "optional" else "card", x, y, w, h, h / 2 if kind == "question" else 12)
         self.cards[name] = (x, y, w, h, kind)
-        lines = [(line, "t") for line in title.split("|")] + [(line, "s") for line in sub.split("|") if line]
+        lines = [(line, "t") for line in title.split("|") if line] + [(line, "s") for line in sub.split("|") if line]
         tall = h >= 100 and icon != "-"
         if tall:
             first = y + (h - 44 - 21 * len(lines)) / 2
@@ -601,10 +628,10 @@ class Flow(Picture):
         for line, font in lines:
             if tall or icon == "-":
                 self.text(x + w / 2, base, line, font + " m")
-                room = w - 16
+                room = w - 10
             else:
                 self.text(x + 64, base, line, font)
-                room = w - 64 - 10
+                room = w - 64 - 6
             if width(line, font) > room:
                 raise Problem(f"{line!r} is {width(line, font):.0f} wide, the card has {room:.0f}")
             base += step
@@ -693,7 +720,8 @@ def main():
     if sys.argv[1:] and not check:
         sys.exit(__doc__)
     bad = 0
-    for source in sorted([*ROOT.glob("docs/**/*.seq"), *ROOT.glob("docs/**/*.flow")]):
+    for source in sorted(path for place in ("assets", "docs") for path in (ROOT / place).rglob("*")
+                         if path.suffix in (".seq", ".flow")):
         name = source.relative_to(ROOT)
         try:
             text = source.read_text(encoding="utf-8")

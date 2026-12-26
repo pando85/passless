@@ -238,9 +238,9 @@ check-doc-links: ## check internal markdown links in docs/
 	@tools/check-doc-links.sh
 
 .PHONY: diagrams
-diagrams: ## draw the pictures of docs/ from their sources
+diagrams: ## draw the pictures of docs/ and assets/ from their sources
 	@tools/diagrams/build.py
 
 .PHONY: check-diagrams
-check-diagrams: ## check that the pictures of docs/ match their sources
+check-diagrams: ## check that the pictures of docs/ and assets/ match their sources
 	@tools/diagrams/build.py --check

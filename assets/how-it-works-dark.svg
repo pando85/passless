@@ -1,84 +1,88 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 436" role="img" aria-labelledby="title desc">
   <title id="title">How Passless signs you and your AI agents in</title>
   <desc id="desc">You use your own browser, and Passless signs in after your click or PIN. An AI agent drives a browser that Passless starts, and your rule for the site decides: allow signs in, ask first asks you, deny refuses. The passkeys stay with Passless, in pass, a TPM or encrypted files.</desc>
-  <!-- how-it-works-light.svg and how-it-works-dark.svg differ only in this style block. -->
+  <!-- Made from how-it-works.flow by tools/diagrams/build.py. Change that file, not this one. -->
   <style>
     text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #eef1f5; }
     .t { font-size: 16.5px; font-weight: 600; }
     .s { font-size: 14px; fill: #a3acb9; }
+    .l { font-size: 14.5px; }
     .m { text-anchor: middle; }
+    .e { text-anchor: end; }
     .head { font-size: 20px; font-weight: 700; fill: #12151a; }
+    .head-note { font-size: 14px; fill: #12151a; opacity: .75; text-anchor: end; }
     .card { fill: #1b2028; stroke: #3a424e; stroke-width: 1.5; }
+    .opt { fill: none; stroke: #8892a0; stroke-width: 1.5; stroke-dasharray: 5 5; }
+    .group { fill: none; stroke: #3a424e; stroke-width: 2; }
     .shell { fill: #12161c; stroke: #eef1f5; stroke-width: 2.5; }
     .bar { fill: #eef1f5; }
     .bar-icon { fill: none; stroke: #12151a; stroke-width: 2.2; stroke-linecap: round; }
     .icon { fill: none; stroke: #eef1f5; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .dot { fill: #eef1f5; }
+    .icon .dot, .origin { stroke: none; fill: #eef1f5; }
+    .origin { fill: #8892a0; }
+    .life { fill: none; stroke: #3a424e; stroke-width: 2; }
     .wire { fill: none; stroke: #8892a0; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; } .yes-i { fill: none; stroke: #6fe09a; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
-    .ask { fill: #45310c; } .ask-t { fill: #ffc766; }
+    .strong { stroke: #eef1f5; stroke-width: 3.5; }
+    .dash { stroke-dasharray: 5 6; }
+    .note { fill: #2a313c; }
+    .chip { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .yes { fill: #143d26; } .yes-t { fill: #6fe09a; }
     .no { fill: #4c1f1c; } .no-t { fill: #ff9c94; }
-    .pill { font-size: 14px; font-weight: 600; text-anchor: middle; }
+    .ask { fill: #45310c; } .ask-t { fill: #ffc766; }
+    .tick { fill: none; stroke: #6fe09a; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+    .dots { stroke-dasharray: 1 6; }
   </style>
-
-  <!-- You -->
-  <rect class="card" x="10" y="82" width="146" height="72" rx="12"/>
-  <g class="icon"><circle cx="43" cy="109" r="7.5"/><path d="M29 133c1-9 7-13 14-13s13 4 14 13"/></g>
-  <text class="t" x="73" y="124">You</text>
-
-  <!-- AI agent -->
-  <rect class="card" x="10" y="212" width="146" height="72" rx="12"/>
-  <g class="icon"><rect x="29" y="240" width="28" height="21" rx="6"/><path d="M43 240v-7M25 248v5M61 248v5"/></g>
-  <g class="dot"><circle cx="43" cy="231" r="2.6"/><circle cx="37.5" cy="250.5" r="2.3"/><circle cx="48.5" cy="250.5" r="2.3"/></g>
-  <text class="t" x="73" y="254">AI agent</text>
-
-  <!-- Browsers -->
-  <rect class="card" x="224" y="82" width="206" height="72" rx="12"/>
-  <g class="icon"><rect x="241" y="105" width="32" height="26" rx="4"/><path d="M241 113h32"/></g>
-  <text class="t" x="286" y="124">Your browser</text>
-
-  <rect class="card" x="224" y="212" width="206" height="72" rx="12"/>
-  <g class="icon"><rect x="241" y="235" width="32" height="26" rx="4"/><path d="M241 243h32"/></g>
-  <text class="t" x="286" y="243">Its browser</text>
-  <text class="s" x="286" y="264">started by Passless</text>
-
-  <!-- Passless -->
   <rect class="shell" x="510" y="12" width="296" height="412" rx="18"/>
-  <path class="bar" d="M510 62V30a18 18 0 0 1 18-18h260a18 18 0 0 1 18 18v32z"/>
-  <g class="bar-icon"><path d="M537 43v-5a11 11 0 0 1 22 0v4"/><path d="M542 48v-10a6 6 0 0 1 12 0v7"/><path d="M548 38v12"/></g>
+  <path class="bar" d="M510 62v-32a18 18 0 0 1 18-18h260a18 18 0 0 1 18 18v32z"/>
+  <rect class="card" x="10" y="82" width="154" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 118)"><circle cx="0" cy="-9" r="7.5"/><path d="M-14 15c1-9 7-13 14-13s13 4 14 13"/></g>
+  <text class="t" x="74" y="123.5">You</text>
+  <rect class="card" x="10" y="212" width="154" height="72" rx="12"/>
+  <g class="icon" transform="translate(44 248)"><rect x="-14" y="-7" width="28" height="21" rx="6"/><path d="M0-7v-7M-18 1v5M18 1v5"/><circle class="dot" cx="0" cy="-16" r="2.6"/><circle class="dot" cx="-5.5" cy="3.5" r="2.3"/><circle class="dot" cx="5.5" cy="3.5" r="2.3"/></g>
+  <text class="t" x="74" y="253.5">AI agent</text>
+  <rect class="card" x="224" y="82" width="206" height="72" rx="12"/>
+  <g class="icon" transform="translate(258 118)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t" x="288" y="123.5">Your browser</text>
+  <rect class="card" x="224" y="212" width="206" height="72" rx="12"/>
+  <g class="icon" transform="translate(258 248)"><rect x="-16" y="-13" width="32" height="26" rx="4"/><path d="M-16-5h32"/></g>
+  <text class="t" x="288" y="243">Its browser</text>
+  <text class="s" x="288" y="264">started by Passless</text>
+  <g class="bar-icon" transform="translate(548 37)"><path d="M-11 6v-5a11 11 0 0 1 22 0v4"/><path d="M-6 11v-10a6 6 0 0 1 12 0v7"/><path d="M0 1v12"/></g>
   <text class="head" x="572" y="44">Passless</text>
-
   <rect class="card" x="530" y="82" width="256" height="72" rx="12"/>
   <text class="t" x="548" y="113">You confirm</text>
   <text class="s" x="548" y="135">with a click or your PIN</text>
-
   <rect class="card" x="530" y="174" width="256" height="148" rx="12"/>
   <text class="t" x="548" y="203">Your rule for this site</text>
-  <rect class="yes" x="548" y="217" width="84" height="25" rx="12.5"/><text class="pill yes-t" x="590" y="234.5">allow</text>
+  <rect class="yes" x="548" y="217" width="84" height="25" rx="12.5"/>
+  <text class="chip yes-t" x="590" y="234.5">allow</text>
   <text class="s" x="646" y="234.5">signs in</text>
-  <rect class="ask" x="548" y="249" width="84" height="25" rx="12.5"/><text class="pill ask-t" x="590" y="266.5">ask first</text>
+  <rect class="ask" x="548" y="249" width="84" height="25" rx="12.5"/>
+  <text class="chip ask-t" x="590" y="266.5">ask first</text>
   <text class="s" x="646" y="266.5">you decide</text>
-  <rect class="no" x="548" y="281" width="84" height="25" rx="12.5"/><text class="pill no-t" x="590" y="298.5">deny</text>
+  <rect class="no" x="548" y="281" width="84" height="25" rx="12.5"/>
+  <text class="chip no-t" x="590" y="298.5">deny</text>
   <text class="s" x="646" y="298.5">refused</text>
-
-  <path class="wire" d="M532 340h254" stroke-dasharray="1 6"/>
-  <g class="icon"><circle cx="555" cy="382" r="8"/><path d="M563 382h17M574 382v7M580 382v5"/></g>
+  <path class="wire dots" d="M532 340h254"/>
+  <g class="icon" transform="translate(566 382)"><circle cx="-11" cy="0" r="7"/><path d="M-4 0h20M9 0v7M16 0v5"/></g>
   <text class="t" x="592" y="378">Your passkeys</text>
   <text class="s" x="592" y="399">pass, TPM or encrypted files</text>
-
-  <!-- Website -->
   <rect class="card" x="872" y="128" width="120" height="132" rx="12"/>
-  <g class="icon"><circle cx="932" cy="163" r="16"/><path d="M916 163h32M932 147c-10 10-10 22 0 32M932 147c10 10 10 22 0 32"/></g>
+  <g class="icon" transform="translate(932 163)"><circle r="16"/><path d="M-16 0h32M0-16c-10 10-10 22 0 32M0-16c10 10 10 22 0 32"/></g>
   <text class="t m" x="932" y="207">Website</text>
-  <path class="yes-i" d="M889 233l4.5 4.5 8-9"/>
-  <text class="pill yes-t" x="940" y="238">Signed in</text>
-
-  <!-- Arrows -->
-  <path class="wire" d="M164 118h50M207 111l7 7-7 7"/>
-  <path class="wire" d="M164 248h50M207 241l7 7-7 7"/>
-  <text class="s m" x="188" y="236">MCP</text>
-  <path class="wire" d="M438 118h64M495 111l7 7-7 7"/>
-  <text class="s m" x="469" y="82">virtual</text><text class="s m" x="469" y="100">USB key</text>
-  <path class="wire" d="M438 248h64M495 241l7 7-7 7"/>
-  <path class="wire" d="M815 194h49M857 187l7 7-7 7"/>
+  <path class="tick" d="M889 233l4.5 4.5 8-9"/>
+  <text class="chip yes-t" x="940" y="238">Signed in</text>
+  <path class="wire" d="M172 118L216 118"/>
+  <path class="wire" d="M209 111l7 7 -7 7"/>
+  <path class="wire" d="M172 248L216 248"/>
+  <path class="wire" d="M209 241l7 7 -7 7"/>
+  <text class="s m" x="192" y="236">MCP</text>
+  <path class="wire" d="M438 118L502 118"/>
+  <path class="wire" d="M495 111l7 7 -7 7"/>
+  <text class="s m" x="470" y="82">virtual</text>
+  <text class="s m" x="470" y="100">USB key</text>
+  <path class="wire" d="M438 248L502 248"/>
+  <path class="wire" d="M495 241l7 7 -7 7"/>
+  <path class="wire" d="M814 194L864 194"/>
+  <path class="wire" d="M857 187l7 7 -7 7"/>
 </svg>
