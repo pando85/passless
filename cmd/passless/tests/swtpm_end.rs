@@ -38,7 +38,7 @@ fn wait_to_be_killed() {
         return;
     }
     let swtpm = Swtpm::new();
-    println!("port {}.", swtpm.port);
+    println!("swtpm {} {}.", swtpm.pid(), swtpm.port);
     std::thread::sleep(Duration::from_secs(60));
 }
 
@@ -51,17 +51,22 @@ fn it_ends_when_the_test_is_killed() {
         .spawn()
         .unwrap();
     let lines = BufReader::new(test.stdout.take().unwrap()).lines();
-    let port = lines.map_while(Result::ok).find_map(|line| {
-        let (_, port) = line.split_once("port ")?;
-        port.strip_suffix('.')?.parse().ok()
+    let swtpm = lines.map_while(Result::ok).find_map(|line| {
+        let (_, swtpm) = line.split_once("swtpm ")?;
+        let (pid, port) = swtpm.strip_suffix('.')?.split_once(' ')?;
+        Some((pid.parse().ok()?, port.parse().ok()?))
     });
-    let port = port.expect("the port");
+    let (pid, port): (i32, u16) = swtpm.expect("the PID and the port");
     assert!(answers(port));
     test.kill().unwrap();
     test.wait().unwrap();
     let killed = Instant::now();
     while answers(port) {
-        assert!(killed.elapsed() < Duration::from_secs(10), "it still runs");
+        if killed.elapsed() > Duration::from_secs(10) {
+            // SAFETY: a plain syscall. It still answers, so the PID is still its own.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("it still runs");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
