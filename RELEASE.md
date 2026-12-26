@@ -38,7 +38,8 @@ Each part has a kind cluster of its own and runs alone too: `charts/passless-raa
   from that release to this one. It starts with the chart of that release:
 
   ```bash
-  docker pull ghcr.io/pando85/passless-raa:X.Y.Z
+  # Built again under the same name: kind cannot load an image as it was pulled from a registry.
+  echo FROM ghcr.io/pando85/passless-raa:X.Y.Z | docker build --pull --provenance=false -t ghcr.io/pando85/passless-raa:X.Y.Z -
   RAA_IMAGE=ghcr.io/pando85/passless-raa:X.Y.Z RAA_NEXT_IMAGE=passless-raa:smoke \
     charts/passless-raa/tests/ha-gate.sh builds
   ```
