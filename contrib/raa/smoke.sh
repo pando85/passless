@@ -41,6 +41,7 @@ cleanup() {
 			echo "--- container log ($slot) ---" >&2
 			docker logs "$slot" 2>&1 | tail -n 40 >&2 || true
 		done
+		[ "$slots" = 0 ] || { echo "--- container log ($site) ---" >&2; docker logs "$site" 2>&1 | tail -n 40 >&2 || true; }
 		echo "--- gateway audit ---" >&2
 		docker exec "$raa" cat /data/gateway-audit.jsonl 2>/dev/null | tail -n 20 >&2 || true
 	fi
@@ -212,7 +213,7 @@ if [ "$slots" != 0 ]; then
 	say "ways out of the browser's network"
 	docker logs "$site"
 	RAA_URL="http://127.0.0.1:$gateway_port/mcp" RAA_TOKEN="$token" RAA_SLOTS="${slot_names[*]}" \
-		BLOCKED_URL="http://$raa_ip:8080/healthz" node "$here/smoke/egress.js"
+		RAA_SITE="$site" BLOCKED_URL="http://$raa_ip:8080/healthz" node "$here/smoke/egress.js"
 fi
 
 # The browser's own endpoints and the container's files stay out of reach (Chromium policy).

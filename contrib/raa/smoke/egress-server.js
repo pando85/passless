@@ -1,5 +1,5 @@
 'use strict';
-// A site for egress.js that is on the "Internet" and on a private network at the same time. It counts whatever
+// A site for egress.js that is on the "Internet" and on a private network at the same time. It logs whatever
 // comes to its private address, which no browser of a slot may reach, and answers DNS for names that change.
 //
 //   node egress-server.js PUBLIC_ADDRESS PRIVATE_ADDRESS TLS_KEY TLS_CHAIN
@@ -13,10 +13,8 @@ const { createHash } = require('node:crypto');
 const [PUBLIC, PRIVATE, key, chain] = process.argv.slice(2);
 const DOWNLOAD = Buffer.alloc(32 << 20, 'passless');
 
-/** What came to the private address, as "protocol port". */
-const reached = [];
-/** Whether somebody asked DNS for a name that no page connects to. */
-let leaked = false;
+/** Log what came to the private address, as "protocol port". */
+const came = (what, from) => console.log(`${new Date().toISOString()} came: ${what} from ${from}`);
 const isPrivate = address => address.replace('::ffff:', '') === PRIVATE;
 
 function answer(req, res) {
@@ -25,8 +23,6 @@ function answer(req, res) {
   switch (url.pathname) {
     case '/':
       return send('text/html', fs.readFileSync(`${__dirname}/egress.html`));
-    case '/reached':
-      return send('text/html', `<p>reached: ${[...reached, ...(leaked ? ['dns'] : [])].join(', ') || 'nothing'}.</p>`);
     case '/redirect':
       res.writeHead(302, { location: url.searchParams.get('to') });
       return res.end();
@@ -54,12 +50,12 @@ function upgrade(req, socket) {
 const tls = { key: fs.readFileSync(key), cert: fs.readFileSync(chain), allowHTTP1: true };
 for (const [server, port] of [[http.createServer(answer), 8080], [http2.createSecureServer(tls, answer), 8443]]) {
   server.on('upgrade', upgrade);
-  server.on('connection', socket => { if (isPrivate(socket.localAddress)) reached.push(`tcp ${port}`); });
+  server.on('connection', socket => { if (isPrivate(socket.localAddress)) came(`tcp ${port}`, socket.remoteAddress); });
   server.listen(port, '0.0.0.0');
 }
 // STUN, TURN and QUIC. Bound to the private address, since a UDP socket does not say where a packet went.
 for (const port of [3478, 8443]) {
-  dgram.createSocket('udp4').on('message', () => reached.push(`udp ${port}`)).bind(port, PRIVATE);
+  dgram.createSocket('udp4').on('message', (_, from) => came(`udp ${port}`, from.address)).bind(port, PRIVATE);
 }
 
 // `rebind.test` has another address with every question, `mixed.test` has both.
@@ -73,7 +69,8 @@ dns.on('message', (question, from) => {
     end += 1 + question[end];
   }
   const name = labels.join('.');
-  if (name === 'leak.test') leaked = true;
+  // No page connects to this name.
+  if (name === 'leak.test') came('dns', from.address);
   const isA = question.readUInt16BE(end + 1) === 1;
   let addresses = [];
   if (isA && name === 'rebind.test') addresses = [[PUBLIC, PRIVATE][questions++ % 2]];
