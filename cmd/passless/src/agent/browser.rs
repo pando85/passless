@@ -735,6 +735,8 @@ pub enum CdpError {
     Relayed,
     /// The browser has not read all of an earlier request yet.
     NotReading,
+    /// The browser read nothing for so long that the daemon ended it.
+    Unresponsive,
 }
 
 impl fmt::Display for CdpError {
@@ -755,6 +757,10 @@ impl fmt::Display for CdpError {
             ),
             Self::TooManyMessages => write!(f, "CDP response exceeds message count limit"),
             Self::NotReading => write!(f, "the browser does not read what it is sent"),
+            Self::Unresponsive => write!(
+                f,
+                "the browser did not read what it was sent, so the daemon ended it; start a new one"
+            ),
             Self::Denied(reason) => write!(f, "CDP request denied: {}", reason),
             Self::Busy => write!(
                 f,
@@ -4089,18 +4095,29 @@ fn check_served_endpoint(url: &str, port: u16, reported_path: Option<&str>) -> R
 fn fetch_ws_debugger_url(port: u16) -> Option<String> {
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 
+    /// For the whole answer, however slowly it comes.
+    const TIMEOUT: Duration = Duration::from_secs(2);
     const LIMIT: usize = 64 * 1024;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .ok()?;
+    stream.set_write_timeout(Some(TIMEOUT)).ok()?;
     let request =
         format!("GET /json/version HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = Vec::new();
-    let _ = (&mut stream).take(LIMIT as u64).read_to_end(&mut response);
+    let mut chunk = [0; 4096];
+    let deadline = Instant::now() + TIMEOUT;
+    while response.len() < LIMIT {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // No time left is an error too.
+        if stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => response.extend_from_slice(&chunk[..read]),
+            _ => break,
+        }
+    }
     let response = String::from_utf8_lossy(&response);
     let (head, body) = response.split_once("\r\n\r\n")?;
     if !head.starts_with("HTTP/1.1 200") {
@@ -4333,7 +4350,10 @@ pub(super) fn signal_process_group(pgid: u32, sig: libc::c_int) {
 pub(super) fn kill_with_descendants(pid: u32) {
     let mut found = vec![pid];
     let mut next = 0;
-    while let Some(parent) = found.get(next).copied() {
+    // Bounded: it can start new ones faster than they are found.
+    while let Some(parent) = found.get(next).copied()
+        && found.len() < BROWSER_RLIMIT_NPROC as usize
+    {
         next += 1;
         if let Ok(content) = fs::read_to_string(format!("/proc/{parent}/task/{parent}/children")) {
             for child in content.split_whitespace().filter_map(|c| c.parse().ok()) {
@@ -4524,13 +4544,16 @@ fn decode_wait_status(status: libc::c_int) -> Option<ExitStatus> {
 }
 
 /// Send one NUL-terminated frame to the browser's CDP pipe, without waiting for the browser: what it
-/// does not take now follows with the next steps. If too much waits, the browser is cut off, because
-/// what the filter decided must not get lost.
+/// does not take now follows with the next steps. If too much waits, the browser is ended, because what
+/// the filter decided must not get lost. The runtime loop finds it like one that crashed.
 fn write_cdp_frame(entry: &mut BrowserLease, json: &str) -> Result<(), CdpError> {
     let cdp = entry.cdp.as_mut().ok_or(CdpError::NoCdpEndpoints)?;
     if cdp.unsent.len() + json.len() >= CDP_MAX_UNSENT_BYTES {
         entry.close_cdp();
-        return Err(CdpError::NotReading);
+        if let Some(browser) = &entry.child {
+            signal_process_group(browser.id(), libc::SIGKILL);
+        }
+        return Err(CdpError::Unresponsive);
     }
     cdp.unsent.extend(json.as_bytes());
     cdp.unsent.push_back(0);
@@ -5915,6 +5938,21 @@ mod tests {
         // Kept to be looked at, and of a browser that may run.
         assert!(root.join("quarantine-2-b").exists() && root.join("c").exists());
         remove_leftovers(&root.join("missing"), uid);
+    }
+
+    #[test]
+    fn test_an_answer_of_the_debugging_port_that_never_ends_is_given_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while stream.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(fetch_ws_debugger_url(port)));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(20)), Ok(None));
     }
 
     #[test]
@@ -8453,6 +8491,18 @@ mod tests {
     fn test_a_browser_that_never_reads_the_commands_of_the_filter_is_cut_off() {
         let (manager, mut browsers) = shared_manager_with_fake_browsers(1);
         let (lease_id, _browser_read, mut browser_write) = browsers.remove(0);
+        let mut browser = Command::new("sleep");
+        let browser = browser.arg("60").process_group(0).spawn().unwrap();
+        let mut old = {
+            let mut manager = manager.lock().unwrap();
+            let lease = manager.leases.get_mut(&lease_id).unwrap();
+            lease.child_reaped = false;
+            lease.child.replace(browser)
+        };
+        if let Some(old) = &mut old {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
         let evaluate = make_cdp_request(1, "Runtime.evaluate");
         let call = spawn_shared_call(&manager, &lease_id, evaluate, Duration::from_secs(20));
         // Each session of the extension's worker is to be detached.
@@ -8473,11 +8523,15 @@ mod tests {
             }
         }
         let result = call.join().unwrap();
-        assert!(matches!(result, Err(CdpError::NotReading)), "{result:?}");
-        assert_eq!(
-            manager.lock().unwrap().lease_has_cdp_pipes(&lease_id),
-            Some(false)
-        );
+        assert!(matches!(result, Err(CdpError::Unresponsive)), "{result:?}");
+        let mut manager = manager.lock().unwrap();
+        assert_eq!(manager.lease_has_cdp_pipes(&lease_id), Some(false));
+        // It is ended, and its session can get another one.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.check_exits().is_empty() {
+            assert!(Instant::now() < deadline, "the browser still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
