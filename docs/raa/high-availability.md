@@ -15,6 +15,7 @@ that the others lack, except its live browsers. **A live browser never moves to 
 - [How many pods, and how large](#how-many-pods-and-how-large)
 - [From one pod to several](#from-one-pod-to-several), and [back](#back-to-one-pod-without-peers)
 - [Changes in two steps](#changes-in-two-steps)
+- [An update that is stuck](#an-update-that-is-stuck)
 - [Removing a user at once](#removing-a-user-at-once)
 - [What can cut a drain short](#what-can-cut-a-drain-short)
 - [Security](#security)
@@ -186,10 +187,10 @@ browsers. Your cluster may need longer to start a pod.
 | **A lost pod was replaced** | A new one was ready after 6 minutes, as Kubernetes waits 5 minutes after it has noticed |
 | **An update of three pods** | 10 to 14 seconds, plus the drain of the old ones. None of 469 calls failed while all pods were replaced twice |
 | **An update of two pods, with clients of the older MCP revisions and of 2026-07-28** at the same time | None of 260 calls and 12 sign-ins failed, and none of 282 and 12 through agentgateway |
-| **From 0.34.0 or 0.35.1 with one pod to one with `peers`** | 5 to 16 seconds from the last answer to the next sign-in |
+| **From 0.34.0, 0.35.1 or 0.36.0 with one pod to one with `peers`** | 5 to 18 seconds from the last answer to the next sign-in |
 | **Vault was sealed for a minute** | A sign-in failed after 1 second, a new session with 502 at once. In open sessions no other call failed. The pods could be replaced meanwhile, in 6 to 12 seconds. 2 seconds after Vault was back, the same session could sign in again, and after 7 seconds another user had signed in in a new one |
 | **The identity provider was gone for a minute** | Sessions and sign-ins went on. A pod that started meanwhile did not become ready, so the update waited; it was complete 7 to 36 seconds after the provider was back |
-| **The Secret with the pods' certificate was changed** | The pods used the new files after 6 to 77 seconds. No sign-in failed |
+| **The Secret with the pods' certificate was changed** | The pods used the new files after 6 to 78 seconds. No sign-in failed |
 | **A new passkey** | A pod with an open store of the user saw it after 36 to 58 seconds, also one that the [sync](sync.md) had sent |
 
 ## What Vault must offer
@@ -374,10 +375,28 @@ back or is deleted from the cluster; make sure that the machine is really off be
   them, with the new fingerprint, when no pod from before the second upgrade is left (the command above): until then one
   that drains can still answer with the old key, and then they must log in once more.
 - **The CA needs no upgrade,** since the pods read these files again when they change. The 2 minutes are for Kubernetes,
-  which needed up to 77 seconds in our tests to bring a changed Secret into the pods. With cert-manager, `ca.crt` and the
+  which needed up to 78 seconds in our tests to bring a changed Secret into the pods. With cert-manager, `ca.crt` and the
   certificate would change at the same time: put the files of these steps into a Secret of your own and name that in
   `peers.tls.existingSecret` first.
 - **A renewed certificate of the same CA** needs none of this.
+
+## An update that is stuck
+
+The old pods go on until a new one is ready. If that takes longer than a few minutes, for example because the new image
+cannot be loaded, do not leave it so: **an old pod that restarts now may not start again.** It finds the configuration of
+the new version, and refuses settings that it does not know. We saw that from 0.36.0 to 0.37.0. When all old pods have
+restarted, nobody can sign in.
+
+If you cannot correct the cause soon, go back to the version before:
+
+```bash
+helm history passless-raa -n raa   # which revision worked last
+helm rollback passless-raa REVISION -n raa
+```
+
+In our test no new pod had become ready, and all three old ones had restarted and failed. 31 seconds after the rollback
+they were ready, and the users could sign in with their passkeys again. It can take 5 minutes longer if the pods have
+failed for a while, as Kubernetes then waits that long between two attempts.
 
 ## Removing a user at once
 
@@ -471,6 +490,7 @@ The gateway's log: `kubectl -n raa logs POD`. Of a pod that crashed, add `--prev
 | "the time to drain is over: ending N sessions that are in use" | Agents worked for longer than `drainTimeout` | Raise it, if they should be able to |
 | A pod is *Terminating* for minutes | It drains | Nothing, or [end it](#removing-a-user-at-once) |
 | "a service exited (status ...); stopping the container", or during a drain "the daemon exited; stopping the gateway at once" | The passless daemon died, perhaps because the pod was out of memory | Look for `OOMKilled` in `kubectl describe pod`, and [raise the limit](#how-many-pods-and-how-large) |
+| An old pod is in *CrashLoopBackOff* during an update, "unknown field" | It restarted, and does not know a setting of the new version | [Complete the update or go back](#an-update-that-is-stuck) |
 | New pods are *Pending* during an update | There is no room for old and new pods together | [Make room](#how-many-pods-and-how-large), or wait until the old ones are gone |
 | 503 for new sessions | All pods are full | `raa_gateway_sessions` and `raa_gateway_sessions_limit` in the [metrics](metrics.md) |
 | 503 for one user in the first seconds of an update | A pod that does not know this user yet could not ask all the others | The client may try again |
