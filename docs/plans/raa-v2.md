@@ -1,5 +1,7 @@
 # RAA V2 plan
 
+**How far it is, and what comes next: [status and roadmap](raa-status.md).**
+
 What follows [RAA V1](raa-v1.md). First, high availability with Vault: several pods serve the same users, so
 an upgrade or a lost node ends the sessions of one pod only. Then, a browser no longer shares the daemon's UID
 or another user's, and users no longer have to be listed one by one. It completes phases 4, 8 and 9 of
