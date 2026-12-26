@@ -416,6 +416,10 @@ mod tests {
                 content,
             }],
             limit: None,
+            network: Some(Network {
+                allow_private: vec!["wiki.example".into()],
+                blocked_networks: vec!["203.0.113.0/24".into()],
+            }),
         }
     }
 

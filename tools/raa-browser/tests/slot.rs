@@ -2010,10 +2010,10 @@ fn a_browser_gets_out_through_its_proxy_only() {
         "169.254.169.254",
     ] {
         browser.tell(&format!("socks {host} {port}"));
-        assert_eq!(browser.hear().as_deref(), Some("4 "), "{host}");
+        assert_eq!(browser.hear().as_deref(), Some("4"), "{host}");
     }
     browser.tell(&format!("socks unknown.test {port}"));
-    browser.hears("4 ");
+    browser.hears("4");
     // Without the proxy there is no way, and its own loopback has nothing but the proxy.
     for (way, result) in [
         (format!("tcp 203.0.113.5:{port}"), "NetworkUnreachable"),

@@ -270,6 +270,10 @@ fn is_private(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
     fn rules(allow_private: &[&str], blocked: &[&str]) -> AddressRules {
         AddressRules::new(
             allow_private
