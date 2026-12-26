@@ -33,6 +33,9 @@ use raa_gateway::session::Wrapper;
 use raa_gateway::share;
 use raa_gateway::starts::Starts;
 use raa_gateway::token::TokenFile;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -69,6 +72,13 @@ fn admin_log(line: &str) {
     writeln!(log, "{line}").unwrap();
 }
 
+/// Whose access token it is.
+fn subject(token: &str) -> String {
+    let claims = token.split('.').nth(1).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+    claims["sub"].as_str().unwrap().to_string()
+}
+
 /// The fake MCP server, and the fake `agent-admin profile unlock|lock`, which logs what it was given
 /// next to the wrapper (a token of mallory is refused). A normal test run passes through it as a no-op.
 #[test]
@@ -80,8 +90,27 @@ fn fake_mcp_child() {
     if let Some(action) = argv.strip_prefix("agent-admin profile ") {
         let mut token = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut token).unwrap();
-        admin_log(&format!("{action} {token}"));
-        std::process::exit(i32::from(action == "unlock mallory"));
+        // Like the daemon, it opens a store for one user at a time.
+        let (action, profile) = action.split_once(' ').unwrap();
+        let log = std::env::var_os("RAA_FAKE_ADMIN_LOG").unwrap();
+        let open = std::path::Path::new(&log).with_extension(format!("open-{profile}"));
+        let is_refused = match action {
+            "lock" => {
+                let _ = std::fs::remove_file(&open);
+                false
+            }
+            _ if profile == "mallory" => true,
+            _ => {
+                let user = subject(&token);
+                let is_other = std::fs::read_to_string(&open).is_ok_and(|open| open != user);
+                if !is_other {
+                    std::fs::write(&open, user).unwrap();
+                }
+                is_other
+            }
+        };
+        admin_log(&format!("{action} {profile} {token}"));
+        std::process::exit(i32::from(is_refused));
     }
     let principal = std::env::var("PASSLESS_AGENT_EXTERNAL_PRINCIPAL").ok();
     let no_list = std::env::var_os("RAA_FAKE_ADMIN_LOG").unwrap();
@@ -1979,10 +2008,9 @@ impl Idp {
     }
 
     fn jwk(&self) -> Value {
-        use base64::Engine;
         let (kid, key) = &*self.key.lock().unwrap();
         let point = key.public_key().to_sec1_bytes();
-        let text = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let text = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
         json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
             "x": text(&point[1..33]), "y": text(&point[33..65]) })
     }
@@ -2644,9 +2672,7 @@ async fn refuses_access_tokens_not_meant_for_it() {
     .await;
     let good = idp.token("alice-id", json!({}));
     let parts: Vec<&str> = good.split('.').collect();
-    use base64::Engine;
-    let b64 =
-        |value: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string());
+    let b64 = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
     let hmac = jsonwebtoken::encode(
         &jsonwebtoken::Header {
             kid: Some("key-1".into()),
