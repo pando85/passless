@@ -2013,7 +2013,7 @@ fn a_browser_gets_out_through_its_proxy_only() {
     let (_dir, _daemon, container, link) = slot_with(options());
     let (_other_dir, _other_daemon, _other_container, other_link) = slot_with(options());
     let mut browser = link.start_with(Part::Browser, "escape", Some(network.clone()));
-    let mut other = other_link.start_with(Part::Browser, "escape", Some(network));
+    let mut other = other_link.start_with(Part::Browser, "escape", Some(network.clone()));
     browser.hears("up");
     other.hears("up");
 
@@ -2093,6 +2093,10 @@ fn a_browser_gets_out_through_its_proxy_only() {
     other.hears("0 203.0.113.5");
     let time: u32 = browser.hear().unwrap().parse().unwrap();
     assert!(time >= 1900, "{time} ms");
+    link.say(&ToSlot::StopBrowser, &[]);
+    link.hears(exited(Part::Browser, None, Some(libc::SIGKILL)));
+    link.start_with(Part::Browser, "echo", Some(network))
+        .hears("up");
     // The log counts, and says nothing about where the browser went.
     let log = container.log();
     assert!(log.contains("proxy refused 1 connections"), "{log}");
