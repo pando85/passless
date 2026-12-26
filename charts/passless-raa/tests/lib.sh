@@ -61,8 +61,9 @@ create_cluster() {
 		return 1
 	fi
 	created=1
-	kind create cluster --name "$cluster" --wait 90s --quiet ${kind_config:+--config "$kind_config"}
-	kind load docker-image --name "$cluster" --quiet "$image" "$rp_image"
+	# With --quiet it would say nothing about an error either; `cleanup` prints this file after one.
+	kind create cluster --name "$cluster" --wait 90s ${kind_config:+--config "$kind_config"} >"$work/step-kind.log" 2>&1
+	kind load docker-image --name "$cluster" "$image" "$rp_image" >>"$work/step-kind.log" 2>&1
 	create_namespace "$ns"
 }
 
