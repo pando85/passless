@@ -307,6 +307,20 @@ impl PassStorageAdapter {
         self.indexed_generation = repository_generation(&self.store_path, &self.path);
     }
 
+    /// After an operation: its own commit only moved HEAD, so the index is still current. Changed
+    /// credential files are different: this operation pulled them without reading a credential (for
+    /// the PIN state, say). They stay unrecorded, so that the next access reloads the index.
+    fn record_finished_operation(&mut self) {
+        if !self.metadata_available() {
+            self.invalidate_managed_state();
+            return;
+        }
+        let generation = repository_generation(&self.store_path, &self.path);
+        if generation.credential_tree_stamp == self.indexed_generation.credential_tree_stamp {
+            self.indexed_generation = generation;
+        }
+    }
+
     fn finish_read<T>(&mut self, result: soft_fido2::Result<T>) -> soft_fido2::Result<T> {
         if self.sync.is_managed() && !self.metadata_available() {
             self.invalidate_managed_state();
@@ -443,7 +457,7 @@ impl CredentialStorage for PassStorageAdapter {
 
     fn end_operation(&mut self) -> soft_fido2::Result<()> {
         self.sync.end_operation();
-        self.record_current_generation();
+        self.record_finished_operation();
         Ok(())
     }
 
@@ -975,6 +989,47 @@ mod tests {
         assert!(store_path.join("fido2/example.com/aa.gpg").exists());
         assert_eq!(
             adapter.indexed_credentials(),
+            Some(vec![("example.com".to_string(), vec![0xaa])])
+        );
+    }
+
+    /// The PIN state is read before the credentials, in an operation of its own (getPinToken). When
+    /// that is what pulls, the next operation must still find a passkey that came with it.
+    #[test]
+    fn an_operation_that_only_pulls_does_not_hide_new_credentials() {
+        use crate::storage::pass::sync::test_support;
+
+        if !test_support::in_isolated_git_process(
+            "storage::pass_refresh::tests::an_operation_that_only_pulls_does_not_hide_new_credentials",
+        ) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (store_path, remote_path) = test_support::store_with_remote(temp.path());
+        let other = test_support::clone_of(&remote_path, &temp.path().join("other"));
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            store_path.clone(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        test_support::push_file(&other, "fido2/example.com/aa.gpg", b"not gpg");
+
+        adapter.begin_operation().unwrap();
+        adapter.sync_handle().prepare_if_needed();
+        adapter.end_operation().unwrap();
+        assert!(store_path.join("fido2/example.com/aa.gpg").exists());
+
+        // Not a real GPG message, so the read fails; what matters is that it is indexed.
+        adapter.begin_operation().unwrap();
+        let _ = adapter.read(&[0xaa]);
+        adapter.end_operation().unwrap();
+        assert_eq!(
+            adapter.inner.indexed_credentials(),
             Some(vec![("example.com".to_string(), vec![0xaa])])
         );
     }
