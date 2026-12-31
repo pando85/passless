@@ -140,7 +140,7 @@ version = "<NEW_VERSION>"
 make update-version
 ```
 
-This updates version references in workspace Cargo.toml files and runs `cargo update --workspace`.
+This updates version references in workspace Cargo.toml files, the Helm chart (`charts/passless-raa/Chart.yaml`), the README (`README.md`), and runs `cargo update --workspace`.
 
 ### Step 6: Update Changelog
 
@@ -194,7 +194,7 @@ gh run list --limit 5
 | Releasing from a feature branch | Changelog generation needs master commit IDs | Checkout master first |
 | Releasing with dirty working tree | Script will fail or produce incomplete release | Commit or stash changes first |
 | Skipping the unshallow check | Shallow clones produce incomplete changelogs | Always check and unshallow if needed |
-| Forgetting `make update-version` after Cargo.toml edit | Version won't propagate to workspace members | Always run `make update-version` |
+| Forgetting `make update-version` after Cargo.toml edit | Version won't propagate to workspace members, chart, or README | Always run `make update-version` |
 | Using `--amend` on a commit | May amend the wrong parent commit after hook failures | Just commit again normally |
 
 ## Troubleshooting
@@ -231,12 +231,13 @@ git commit -m "release: Version <VERSION>"
 | File | Role |
 |------|------|
 | `Cargo.toml` | Workspace version (single source of truth) |
+| `README.md` | User-facing version in install instructions |
 | `cliff.toml` | git-cliff configuration for changelog generation |
 | `CHANGELOG.md` | Generated changelog (auto-tag reads version from here) |
 | `.github/workflows/auto-tag.yaml` | Creates signed GPG tag on push to master |
-| `.github/workflows/rust.yml` | Builds, tests, publishes to crates.io and GitHub on tag |
+| `.github/workflows/rust.yml` | Builds, tests, publishes to crates.io and GitHub on tag; includes version consistency check |
 | `.github/workflows/aur-publish.yml` | Publishes AUR packages on tag |
-| `Makefile` | `update-version` and `update-changelog` targets |
+| `Makefile` | `update-version`, `update-changelog`, and `check-version` targets |
 | `.ci/release.sh` | Full release script |
 
 ## Checklist

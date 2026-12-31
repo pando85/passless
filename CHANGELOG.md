@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.38.1](https://github.com/pando85/passless/tree/v0.38.1) - 2026-12-31
+
+### Fixed
+
+- pass: Reload the index when an operation only pulled ([24b24f0](https://github.com/pando85/passless/commit/24b24f05d2467bd2a1db6dead0fb3b229ecb6203))
+- pass: Index a store again that comes back unchanged ([122ca42](https://github.com/pando85/passless/commit/122ca42b90836104001d574ccb2c48ecbb6ef46a))
+
+### Documentation
+
+- Add the status and roadmap of remote agent access ([0192796](https://github.com/pando85/passless/commit/0192796c0d4b5991b80c6cad5e393d0af3cc5a1b))
+- Say what an older version does with new audit records ([7972b6b](https://github.com/pando85/passless/commit/7972b6b5d4b59dd5c2168cc4922b8153c84fe804))
+
+### Build
+
+- deps: Update Rust crate rpassword to v8 ([a1b4e55](https://github.com/pando85/passless/commit/a1b4e5597e15e37fdc759f428106346fa8cf68e3))
+- deps: Update Rust crate proc-macro2 to v1.0.112 (#868) ([68c82de](https://github.com/pando85/passless/commit/68c82dea956600f4a5be91b0a9632ffa1e437f02))
+- deps: Update Rust crate ureq to v3.6.1 (#869) ([6415c8a](https://github.com/pando85/passless/commit/6415c8ab512685a868bee8dcdadb98e120cba2c0))
+- deps: Update Rust crate proc-macro2 to v1.0.113 (#870) ([0b82a4c](https://github.com/pando85/passless/commit/0b82a4cc0998ec583dda916cd247c7c89be1b600))
+- deps: Update Rust crate signal-hook to v0.4.7 (#871) ([b2b8e11](https://github.com/pando85/passless/commit/b2b8e11034e62f52bd28e9105105bb18ada4d9ad))
+- deps: Update Rust crate thiserror to v2.0.26 (#873) ([ed9983d](https://github.com/pando85/passless/commit/ed9983db65c369168d5b1b55b0d386ff120e138a))
+- deps: Update Rust crate syn to v3.0.12 (#872) ([96a4467](https://github.com/pando85/passless/commit/96a4467d36512290525024bf8e29a64f5beb8a5f))
+- deps: Update Rust crate tokio to v1.55.1 (#875) ([0f6cc47](https://github.com/pando85/passless/commit/0f6cc472aaf733975a17a686075530e736864947))
+- deps: Update Rust crate thiserror to v2.0.27 (#874) ([b4b9fe9](https://github.com/pando85/passless/commit/b4b9fe9d0e61c23a05b3adf51b1ca21b0f497a30))
+- deps: Update Rust crate prs-lib to v0.5.10 (#876) ([50554dc](https://github.com/pando85/passless/commit/50554dc47565310cc59ad2fc0d87e6a4ab1642ce))
+- deps: Update Rust crate hyper-util to v0.1.23 (#878) ([ff1ad25](https://github.com/pando85/passless/commit/ff1ad252d468992d01077e7c0d9afd5778cfc978))
+- deps: Update Rust crate zbus to v6.10.0 (#879) ([4e26598](https://github.com/pando85/passless/commit/4e265987aca3f936457dbb0a942666c08f72c55f))
+- deps: Update Rust crate zbus to v6.11.0 (#880) ([0a500a3](https://github.com/pando85/passless/commit/0a500a355e45bd2e96703db4b94e98ac00e0a5c0))
+- deps: Update Rust crate zbus to v6.11.1 (#881) ([32049ee](https://github.com/pando85/passless/commit/32049ee9d6886a9385f0642a9c7b653c0bea9bfc))
+- deps: Update Rust crate serde_json to v1.0.158 (#883) ([5e9921b](https://github.com/pando85/passless/commit/5e9921bb9480f0b91bc60c6ad85ad35ed55ce268))
+- deps: Update Rust crate syn to v3.0.14 (#884) ([b739ff0](https://github.com/pando85/passless/commit/b739ff0b7585a6f05862e2de1af48639c23b2b32))
+- deps: Update Rust crate thiserror to v2.0.28 (#885) ([adf03b0](https://github.com/pando85/passless/commit/adf03b0106245dbc10ecc1559ecc173ebe88d64f))
+
 ## [v0.38.0](https://github.com/pando85/passless/tree/v0.38.0) - 2026-12-26
 
 Agents can now ask where they may sign in, and learn why a sign-in did not work. If you run remote agent access (RAA) for several users, you can change rules and block users without interrupting the others, limit what each user takes, and turn on alerts. Agent mode, RAA and the sync are still experimental.

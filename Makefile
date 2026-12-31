@@ -149,13 +149,14 @@ release:	## generate vendor.tar.gz, $(PKG_BASE_NAME).tar.gz, and completions
 	@echo Released binaries in $(CARGO_TARGET_DIR)/$(CARGO_TARGET)/release/: passless, passless-git-sync, sign-proxy, agent-prompt-probe, raa-gateway
 
 .PHONY: update-version
-update-version: ## update version from VERSION file in all Cargo.toml manifests
+update-version: ## update version from Cargo.toml in all manifests and the README
 update-version: */Cargo.toml
 	@VERSION=$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1); \
 	sed -i -E "s/(passless-[a-z0-9-]+ = \{ path = \"[^\"]+\", version = )\"[^\"]+\"/\1\"$$VERSION\"/g" Cargo.toml && \
 	cargo update --workspace ; \
 	sed -i -E "s/^((version|appVersion): ).*/\1\"$$VERSION\"/; s|(image: ghcr.io/pando85/passless-raa:).*|\1$$VERSION|" charts/passless-raa/Chart.yaml ; \
-	echo updated to version "$$VERSION" cargo files and chart ; \
+	sed -i -E "s/^(version=)[0-9]+\.[0-9]+\.[0-9]+( *# the latest release)/\1$$VERSION\2/" README.md ; \
+	echo updated to version "$$VERSION" cargo files, chart and README ; \
 
 .PHONY: publish
 publish:	## publish the crates that crates.io does not have at this version yet
@@ -241,6 +242,17 @@ uninstall: uninstall-systemd uninstall-udev uninstall-sysusers uninstall-binary 
 .PHONY: check-doc-links
 check-doc-links: ## check internal markdown links in docs/
 	@tools/check-doc-links.sh
+
+.PHONY: check-version
+check-version: ## verify that the version in README.md matches Cargo.toml
+	@CARGO_VERSION=$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1); \
+	README_VERSION=$$(sed -n 's/^version=\([0-9]\+\.[0-9]\+\.[0-9]\+\) *# the latest release/\1/p' README.md); \
+	if [ "$$CARGO_VERSION" != "$$README_VERSION" ]; then \
+		echo "Version mismatch: Cargo.toml has $$CARGO_VERSION but README.md has $$README_VERSION" >&2; \
+		echo "Run 'make update-version' to synchronize." >&2; \
+		exit 1; \
+	fi; \
+	echo "Version check passed: $$CARGO_VERSION"
 
 .PHONY: diagrams
 diagrams: ## draw the pictures of docs/ and assets/ from their sources
