@@ -39,7 +39,8 @@ pub struct PassStorageAdapter {
     store_path: PathBuf,
     path: PathBuf,
     gpg_backend: GpgBackend,
-    indexed_generation: RepositoryGeneration,
+    /// The repository state that the index was built from, or `None` while no index is loaded.
+    indexed_generation: Option<RepositoryGeneration>,
     sync: PassGitSync,
     availability_epoch: Option<u64>,
     /// Set after the user was told the store is unavailable, until it is usable again.
@@ -108,10 +109,7 @@ impl PassStorageAdapter {
                 store_path,
                 path,
                 gpg_backend,
-                indexed_generation: RepositoryGeneration {
-                    head: None,
-                    credential_tree_stamp: 0,
-                },
+                indexed_generation: None,
                 sync,
                 availability_epoch: None,
                 unavailable_notified: false,
@@ -139,7 +137,7 @@ impl PassStorageAdapter {
             gpg_backend,
             allow_create_without_prompt,
         )?;
-        let indexed_generation = repository_generation(&store_path, &path);
+        let indexed_generation = Some(repository_generation(&store_path, &path));
         let sync = PassGitSync::new(store_path.clone(), git_sync, git_auto_push);
 
         let mut adapter = Self {
@@ -160,7 +158,7 @@ impl PassStorageAdapter {
             .ensure_local_exclude_pattern(TEMP_FILE_EXCLUDE_PATTERN);
         adapter.sync.prepare_startup();
         let generation = repository_generation(&adapter.store_path, &adapter.path);
-        if generation != adapter.indexed_generation {
+        if adapter.indexed_generation != Some(generation) {
             adapter.reload_from_repository(generation)?;
         }
 
@@ -173,6 +171,7 @@ impl PassStorageAdapter {
 
     /// Drop the credential index, iteration state and decrypted cache.
     fn drop_loaded_state(&mut self) {
+        self.indexed_generation = None;
         self.inner = InnerPassStorageAdapter::empty(
             self.store_path.clone(),
             self.path.clone(),
@@ -236,7 +235,7 @@ impl PassStorageAdapter {
             ));
         }
         self.inner = inner;
-        self.indexed_generation = generation;
+        self.indexed_generation = Some(generation);
         self.availability_epoch = Some(epoch);
         Ok(())
     }
@@ -264,7 +263,7 @@ impl PassStorageAdapter {
             self.gpg_backend,
         )?;
         // The constructor may pull newer remote state, so sample again after it returns.
-        self.indexed_generation = repository_generation(&self.store_path, &self.path);
+        self.indexed_generation = Some(repository_generation(&self.store_path, &self.path));
         Ok(())
     }
 
@@ -279,7 +278,7 @@ impl PassStorageAdapter {
     fn refresh_if_repository_changed(&mut self) -> Result<()> {
         self.refresh_availability()?;
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation != self.indexed_generation
+        if self.indexed_generation != Some(generation)
             && let Err(error) = self.reload_from_repository(generation)
         {
             // Never keep serving cached credentials from a store that vanished.
@@ -304,7 +303,7 @@ impl PassStorageAdapter {
             self.invalidate_managed_state();
             return;
         }
-        self.indexed_generation = repository_generation(&self.store_path, &self.path);
+        self.indexed_generation = Some(repository_generation(&self.store_path, &self.path));
     }
 
     /// After an operation: its own commit only moved HEAD, so the index is still current. Changed
@@ -316,8 +315,10 @@ impl PassStorageAdapter {
             return;
         }
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation.credential_tree_stamp == self.indexed_generation.credential_tree_stamp {
-            self.indexed_generation = generation;
+        if self.indexed_generation.is_some_and(|indexed| {
+            indexed.credential_tree_stamp == generation.credential_tree_stamp
+        }) {
+            self.indexed_generation = Some(generation);
         }
     }
 
@@ -338,7 +339,7 @@ impl PassStorageAdapter {
         if !self.metadata_available() {
             return 0;
         }
-        if generation == self.indexed_generation {
+        if self.indexed_generation == Some(generation) {
             return self.inner.count_credentials();
         }
 
@@ -368,7 +369,7 @@ impl PassStorageAdapter {
             return None;
         }
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation == self.indexed_generation {
+        if self.indexed_generation == Some(generation) {
             return self.inner.count_for_rp(rp_id);
         }
         match load_credential_paths(&self.store_path.join(&self.path), "gpg") {
@@ -485,7 +486,7 @@ impl CredentialStorage for PassStorageAdapter {
             return None;
         }
         let generation = repository_generation(&self.store_path, &self.path);
-        if generation == self.indexed_generation {
+        if self.indexed_generation == Some(generation) {
             return self.inner.indexed_credentials();
         }
         match load_credential_paths(&self.store_path.join(&self.path), "gpg") {
@@ -1032,6 +1033,45 @@ mod tests {
             adapter.inner.indexed_credentials(),
             Some(vec![("example.com".to_string(), vec![0xaa])])
         );
+    }
+
+    /// A failed reload empties the index. The store may come back exactly as it was, so the
+    /// generation from before must not count as indexed any more.
+    #[test]
+    fn a_store_that_comes_back_after_a_failed_operation_is_indexed_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        fs::create_dir_all(store.join("fido2/example.com")).unwrap();
+        fs::write(
+            store.join(".gpg-id"),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        )
+        .unwrap();
+        fs::write(store.join("fido2/example.com/aa.gpg"), b"not gpg").unwrap();
+        let mut adapter = PassStorageAdapter::new_with_options_and_git_sync(
+            store.clone(),
+            PathBuf::from("fido2"),
+            GpgBackend::GnupgBin,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(adapter.inner.indexed_credentials().unwrap().len(), 1);
+
+        // The store is closed, and a sign-in is tried.
+        let away = temp.path().join("away");
+        fs::rename(&store, &away).unwrap();
+        fs::create_dir(&store).unwrap();
+        adapter.begin_operation().unwrap();
+        assert!(adapter.read(&[0xaa]).is_err());
+        adapter.end_operation().unwrap();
+
+        // It comes back unchanged.
+        fs::remove_dir(&store).unwrap();
+        fs::rename(&away, &store).unwrap();
+        let _ = adapter.read(&[0xaa]);
+        assert_eq!(adapter.inner.indexed_credentials().unwrap().len(), 1);
     }
 
     #[test]
