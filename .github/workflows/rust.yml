@@ -35,6 +35,16 @@ jobs:
       - name: Run cargo fmt
         run: cargo fmt --all -- --check
 
+  version:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Check that README version matches Cargo.toml
+        run: make check-version
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
