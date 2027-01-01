@@ -343,6 +343,23 @@ impl PassGitSync {
         state.last_read_pull = Some(Instant::now());
     }
 
+    /// Whether the repository index contains unresolved merge conflicts.
+    ///
+    /// Conflicts are left in place for the user to resolve; callers must not treat a failed
+    /// pull as permission to overwrite either side.
+    pub fn has_conflicts(&self) -> bool {
+        let state = self.lock_state();
+        let Ok(repository) = Repository::open(&state.store_path) else {
+            return false;
+        };
+        let Ok(mut index) = repository.index() else {
+            return false;
+        };
+        index
+            .conflicts()
+            .is_ok_and(|mut conflicts| conflicts.any(|conflict| conflict.is_ok()))
+    }
+
     /// Mark a synchronized file change. Local-only state must never call this.
     pub fn mark_dirty(&self, message: impl Into<String>) {
         let mut state = self.lock_state();
@@ -384,6 +401,22 @@ impl PassGitSync {
                 warn!("Failed to prepare password-store Git sync before finalize: {error}");
             }
             state.prepared = true;
+        }
+
+        // An unresolved merge must never be finalized. Keep the local changes and dirty
+        // state so a later operation can retry after the user resolves the conflict.
+        if Repository::open(&state.store_path)
+            .ok()
+            .and_then(|repository| repository.index().ok())
+            .is_some_and(|mut index| {
+                index
+                    .conflicts()
+                    .is_ok_and(|mut conflicts| conflicts.any(|conflict| conflict.is_ok()))
+            })
+        {
+            warn!("Password-store Git sync has unresolved merge conflicts; skipping finalize");
+            state.prepared = false;
+            return;
         }
 
         let message = match state.messages.as_slice() {
