@@ -966,7 +966,11 @@ mod tests {
             .args(["fetch", "origin"])
             .output()
             .unwrap();
-        assert!(fetch.status.success(), "git fetch failed: {}", String::from_utf8_lossy(&fetch.stderr));
+        assert!(
+            fetch.status.success(),
+            "git fetch failed: {}",
+            String::from_utf8_lossy(&fetch.stderr)
+        );
         let merge = Command::new("git")
             .arg("-C")
             .arg(&store_path)
