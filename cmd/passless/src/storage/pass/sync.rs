@@ -922,6 +922,69 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_merge_conflicts_are_detected_and_preserved() {
+        if !test_support::in_isolated_git_process(
+            "storage::pass::sync::tests::unresolved_merge_conflicts_are_detected_and_preserved",
+        ) {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (store_path, remote_path) = test_support::store_with_remote(temp.path());
+        let other = test_support::clone_of(&remote_path, &temp.path().join("other"));
+        let relative = "fido2/example.com/aa.gpg";
+
+        // Commit a local version without pushing it.
+        let local = Repository::open(&store_path).unwrap();
+        let local_file = store_path.join(relative);
+        fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        fs::write(&local_file, b"local encrypted bytes").unwrap();
+        let mut index = local.index().unwrap();
+        index.add_path(Path::new(relative)).unwrap();
+        index.write().unwrap();
+        let tree = local.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = Signature::now("Passless Test", "passless@example.invalid").unwrap();
+        let parent = local.head().unwrap().peel_to_commit().unwrap();
+        local
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "local credential update",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+
+        // Push a different version of the same path from another clone.
+        test_support::push_file(&other, relative, b"remote encrypted bytes");
+
+        let branch = local.head().unwrap().shorthand().unwrap().to_string();
+        let fetch = Command::new("git")
+            .arg("-C")
+            .arg(&store_path)
+            .args(["fetch", "origin"])
+            .output()
+            .unwrap();
+        assert!(fetch.status.success(), "git fetch failed: {}", String::from_utf8_lossy(&fetch.stderr));
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(&store_path)
+            .args(["merge", &format!("origin/{branch}")])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "the divergent credential edits must conflict");
+
+        let sync = PassGitSync::new(store_path.clone(), true, true);
+        assert!(sync.has_conflicts());
+        assert_eq!(
+            fs::read(&local_file).unwrap(),
+            b"local encrypted bytes",
+            "conflict detection must not discard the local working copy"
+        );
+    }
+
+    #[test]
     fn helper_is_resolved_next_to_passless_binary() {
         let current = Path::new("/usr/bin/passless");
         assert_eq!(
