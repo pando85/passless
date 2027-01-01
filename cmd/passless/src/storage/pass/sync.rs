@@ -938,7 +938,7 @@ mod tests {
         let local = Repository::open(&store_path).unwrap();
         let local_file = store_path.join(relative);
         fs::create_dir_all(local_file.parent().unwrap()).unwrap();
-        fs::write(&local_file, b"local encrypted bytes").unwrap();
+        fs::write(&local_file, b"\0local encrypted bytes").unwrap();
         let mut index = local.index().unwrap();
         index.add_path(Path::new(relative)).unwrap();
         index.write().unwrap();
@@ -957,7 +957,7 @@ mod tests {
             .unwrap();
 
         // Push a different version of the same path from another clone.
-        test_support::push_file(&other, relative, b"remote encrypted bytes");
+        test_support::push_file(&other, relative, b"\0remote encrypted bytes");
 
         let branch = local.head().unwrap().shorthand().unwrap().to_string();
         let fetch = Command::new("git")
