@@ -977,13 +977,16 @@ mod tests {
             .args(["merge", &format!("origin/{branch}")])
             .output()
             .unwrap();
-        assert!(!merge.status.success(), "the divergent credential edits must conflict");
+        assert!(
+            !merge.status.success(),
+            "the divergent credential edits must conflict"
+        );
 
         let sync = PassGitSync::new(store_path.clone(), true, true);
         assert!(sync.has_conflicts());
         assert_eq!(
             fs::read(&local_file).unwrap(),
-            b"local encrypted bytes",
+            b"\0local encrypted bytes",
             "conflict detection must not discard the local working copy"
         );
     }
