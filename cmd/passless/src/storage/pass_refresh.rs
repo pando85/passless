@@ -1,4 +1,4 @@
-use crate::notification::show_info_notification;
+use crate::notification::{interaction_mode_is_automatic, show_info_notification};
 use crate::storage::index::load_credential_paths;
 use crate::storage::pass::availability::AvailabilityPolicy;
 use crate::storage::pass::sync::PassGitSync;
@@ -47,6 +47,8 @@ pub struct PassStorageAdapter {
     unavailable_notified: bool,
     /// Set after a failed index refresh was logged at warn level, until one succeeds.
     refresh_failure_logged: bool,
+    /// Avoid repeating the human-mode notification while the same conflict persists.
+    conflict_notified: bool,
 }
 
 impl PassStorageAdapter {
@@ -114,6 +116,7 @@ impl PassStorageAdapter {
                 availability_epoch: None,
                 unavailable_notified: false,
                 refresh_failure_logged: false,
+                conflict_notified: false,
             };
             adapter
                 .sync
@@ -150,6 +153,7 @@ impl PassStorageAdapter {
             availability_epoch: Some(0),
             unavailable_notified: false,
             refresh_failure_logged: false,
+            conflict_notified: false,
         };
 
         // Never let a Git-sync `git add .` stage a temporary file a crash left behind.
@@ -267,11 +271,35 @@ impl PassStorageAdapter {
         Ok(())
     }
 
+    /// Notify once while an unresolved Git merge conflict is present. This is informational:
+    /// authentication continues against the local working copy and no side is selected.
+    fn notify_sync_conflict(&mut self) {
+        if !self.sync.has_conflicts() {
+            self.conflict_notified = false;
+            return;
+        }
+        if self.conflict_notified {
+            return;
+        }
+        self.conflict_notified = true;
+
+        // Automatic mode has no human to notify. Invalid configuration is also left to the
+        // existing interaction-mode error handling rather than opening an unexpected prompt.
+        if interaction_mode_is_automatic() != Ok(false) {
+            return;
+        }
+        let body = "Changes to the same password-store file were made on multiple devices. Resolve the Git conflict in your password store; Passless will keep using the local copy and will retry synchronization after the conflict is resolved.";
+        if let Err(error) = show_info_notification("Password store sync conflict", body) {
+            warn!("Failed to show password-store conflict notification: {error}");
+        }
+    }
+
     /// Before a read: pull (see [`PassGitSync::prepare_for_read`]), then reload the index when
     /// the repository changed.
     fn prepare_for_read(&mut self) -> Result<()> {
         self.refresh_availability()?;
         self.sync.prepare_for_read();
+        self.notify_sync_conflict();
         self.refresh_if_repository_changed()
     }
 
@@ -295,6 +323,7 @@ impl PassStorageAdapter {
     fn prepare_for_access(&mut self) -> Result<()> {
         self.refresh_availability()?;
         self.sync.prepare_if_needed();
+        self.notify_sync_conflict();
         self.refresh_if_repository_changed()
     }
 
