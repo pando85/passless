@@ -13,10 +13,10 @@ use std::cell::RefCell;
 /// Lock levels in acquisition order (lower first). See `LOCKING.md` for what each level covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockLevel {
-    /// `AgentRuntime::managed_sessions[profile]`, held for short sections only.
+    /// `ProfileRuntime::sessions` (the session slot of a profile), held for short sections only.
     ManagedSession = 5,
     /// `AgentRuntime::completed_sessions` (how ended principal sessions ended). A leaf, taken
-    /// under a `managed_sessions` slot when a session ends, so that one critical section records
+    /// under a session slot when a session ends, so that one critical section records
     /// its end and removes it from the slot.
     CompletedSessions = 6,
     /// `ProfileRuntime::lifecycle_lock` (the launches and browsers of a profile change together).
@@ -29,6 +29,9 @@ pub enum LockLevel {
     Storage = 40,
     /// `AgentRuntime::agent_config` (the configuration in force; written only by a reload).
     AgentConfig = 45,
+    /// The set of profiles (`runtime::profile_set::ProfileSet`). A leaf: held only to copy references
+    /// out, or to add and remove profiles.
+    ProfileSet = 46,
     /// The `SignContextRegistry` maps.
     SignRegistry = 50,
     /// `RequestLimiter::profiles` (per-profile counters; a short section, nothing nested).
@@ -81,6 +84,7 @@ impl LockLevel {
         matches!(
             self,
             Self::CompletedSessions
+                | Self::ProfileSet
                 | Self::Policy
                 | Self::GrantedRulesView
                 | Self::TransportReadiness

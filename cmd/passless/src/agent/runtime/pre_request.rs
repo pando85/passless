@@ -3,7 +3,7 @@
 //!
 //! The principal checks of `handle_principal` (capability, peer credentials, process identity,
 //! namespaces, cgroup, ancestry) have passed and identified the requester's principal session.
-//! The handler releases the `managed_sessions` slot before anything else: a pre-request may wait
+//! The handler releases the session slot before anything else: a pre-request may wait
 //! for the human (LOCKING.md rule 3). Then, in the amendment's order:
 //!
 //! 1. the action is listed in the profile's live `pre_request_actions` (`not_enabled`);
@@ -168,7 +168,7 @@ impl PreRequestRefusals {
     }
 }
 
-/// What the requester is: copied out of the `managed_sessions` slot before it is released.
+/// What the requester is: copied out of the session slot before it is released.
 pub(super) struct Requester {
     pub session_id: PrincipalSessionId,
     /// The principal session's own deadline: a pre-approval never outlives it.
@@ -1086,15 +1086,15 @@ impl AgentRuntime {
     }
 
     /// Whether `session` is still a live principal session of `profile_id`. Takes the
-    /// `managed_sessions` slot (rank 5) alone; called with no lock held.
+    /// session slot (rank 5) alone; called with no lock held.
     pub(super) fn principal_session_alive(
         &self,
         profile_id: &ProfileId,
         session: &PrincipalSessionId,
     ) -> bool {
-        self.managed_sessions.get(profile_id).is_some_and(|slot| {
+        self.profiles.get(profile_id).is_some_and(|profile| {
             crate::agent::lock_order::lock(
-                slot,
+                &profile.sessions,
                 crate::agent::lock_order::LockLevel::ManagedSession,
             )
             .iter()

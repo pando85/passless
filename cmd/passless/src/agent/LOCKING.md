@@ -67,8 +67,8 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 
 | Rank | Lock | Declared at | Notes |
 |---|---|---|---|
-| 5 T | `managed_sessions[profile]` slot | `runtime.rs` (`AgentRuntime.managed_sessions`) | Held for short sections only, so that a session can be listed and ended at any time. The launch of a session holds it from its look at `enabled` to the new entry. `handle_principal` finds and verifies the session under it, copies what the request needs and releases it before it handles the request (only `Authority` is answered under it, from memory). A browser launch takes it again for its first and last step (see "Browser launch"), and `BrowserControl` before it hands out the answer. A parked `RequestAccess`, and the check after a pre-request was admitted (the session may have ended since the slot was released), take it alone, with nothing held, to check that its session is still alive. It is the outermost runtime lock. |
-| 6 T | `completed_sessions` (how ended principal sessions ended) | `runtime.rs` (`AgentRuntime.completed_sessions`) | A leaf. Every end path (exit, reap, terminate, revoke, profile disabled, shutdown) records a session's end under its `managed_sessions` slot (5), in the same critical section that removes the session from the slot (`end_session_in_slot`), so `WaitPrincipal` and `SessionEnd`, which look in the slot and then here, always find a session in one place or the other. `WaitPrincipal`, `SessionEnd` and the runtime loop's pruning take it alone. |
+| 5 T | The profile's session slot, `ProfileRuntime::sessions` | `runtime.rs` (`ProfileRuntime`) | Held for short sections only, so that a session can be listed and ended at any time. The launch of a session holds it from its look at `enabled` to the new entry. `handle_principal` finds and verifies the session under it, copies what the request needs and releases it before it handles the request (only `Authority` is answered under it, from memory). A browser launch takes it again for its first and last step (see "Browser launch"), and `BrowserControl` before it hands out the answer. A parked `RequestAccess`, and the check after a pre-request was admitted (the session may have ended since the slot was released), take it alone, with nothing held, to check that its session is still alive. It is the outermost runtime lock. |
+| 6 T | `completed_sessions` (how ended principal sessions ended) | `runtime.rs` (`AgentRuntime.completed_sessions`) | A leaf. Every end path (exit, reap, terminate, revoke, profile disabled, shutdown) records a session's end under its profile's session slot (5), in the same critical section that removes the session from the slot (`end_session_in_slot`), so `WaitPrincipal` and `SessionEnd`, which look in the slot and then here, always find a session in one place or the other. `WaitPrincipal`, `SessionEnd` and the runtime loop's pruning take it alone. |
 | 10 T | `ProfileRuntime::lifecycle_lock` | `runtime.rs` (`ProfileRuntime`) | Held for short sections only, never across the start of a browser. It makes the profile's unfinished launches (`ProfileRuntime::launches`) and its browser bookkeeping (35) change together. |
 | 20 T | Backend operation lock | `backend.rs` (`CredentialBackendHandle.operation_lock`); the human one in `main.rs` (`ServiceHandler.operation_lock`) | See rule 4. Admin credential handlers take it before storage. |
 | 25 | Human `ServiceHandler.service` | `main.rs` | Human CTAP path only: operation lock, then service, then storage. |
@@ -77,6 +77,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | 40 T | Backend credential storage, and `pin_storage` | `backend.rs`, `runtime.rs` (`ProfileRuntime.credential_storage`) | The browser launch reads storage with nothing else held. Ceremonies release storage before key use (see "Fixed in P5"). |
 | 45 T | `AgentRuntime::agent_config` (`RwLock`) | `runtime.rs` | Read for the live profile configuration on launch. A reload holds the write guard across `PolicyRuntime::reload` and releases it before closing browsers. |
 | — | `AgentRuntime::config_watch` | `runtime.rs` | A leaf: the text of the configuration file that was applied or seen last. A reload takes it under `agent_config` (45), so that the thread that looks at the file (`config_loop`) never applies an older text after a newer one. That thread takes it alone, and reads the file with nothing held. |
+| 46 T | `ProfileSet::profiles` (`RwLock`) | `runtime/profile_set.rs` | A leaf. Held to copy references (`Arc<ProfileRuntime>`) out, or to add and remove profiles, and never while a profile is used. See "The set of profiles". |
 | 50 T | `SignContextRegistry` maps: `entries`, `registration_entries`, `revoked_registrations`, `revoked_signs` | `sign.rs` | They never nest. Each guard is released before the next map is locked and before a session is revoked. |
 | 55 T | `RequestLimiter::profiles` | `capacity.rs` | Per-profile request counters; a short section with nothing nested. |
 | 60 T | `AgentSession::state` (replay table and budget) | `session.rs` | Taken by `claim`, `record_completion` and `operations_used`. Never held across the in-flight slot. |
@@ -102,7 +103,7 @@ checks (for example `sign_path_follows_the_lock_order`, and the `lock_order` uni
 | — | `Launched` (the browsers that run) | `launched.rs` | A leaf. A launch records its browser in it as soon as it is started, with nothing held. A daemon that stops ends the browsers through it alone, before anything that can take longer than the daemon may take to stop; it sends the signals and waits for the browsers with the mutex released. |
 | — | `CREATING` in `ensure_runtime_root` | `browser.rs` | A leaf, held while one launch looks for the directory of all browsers and creates it, so that another one does not find it before it is handed to the browser's user. |
 | — | `PassGitSync` state | `storage/pass/sync.rs` | A leaf inside the pass backend. Recovered when poisoned. A one-call (implicit) Git-sync operation ends from a drop guard (`ImplicitOperation`), so a panic cannot leave its depth counter raised. |
-| — | `loops`, `sign_server_handle`, `WorkerTracker.handles`, `pending_waits` | `runtime.rs` | Join-handle and bookkeeping locks. They never nest with the locks above. A `join()` under them only joins threads that do not take them. The pending waits are taken out of `pending_waits` before they are polled, which takes the `managed_sessions` slots (5). |
+| — | `loops`, `sign_server_handle`, `WorkerTracker.handles`, `pending_waits` | `runtime.rs` | Join-handle and bookkeeping locks. They never nest with the locks above. A `join()` under them only joins threads that do not take them. The pending waits are taken out of `pending_waits` before they are polled, which takes the session slots (5). |
 | — | Prompt child: `Inbox::state` | `escalation_prompt.rs` | A separate process (the re-executed prompt child, or the validation probe). A leaf: it guards the stdin line queue and is never held across an await or another lock. |
 | — | Relay (`sign-proxy`): `Relay::output`, `Relay::in_flight` | `bin/sign-proxy.rs` | A separate process. The two never nest: an id is retired or drained under `in_flight`, which is released before a frame is written under `output`. |
 
@@ -168,7 +169,7 @@ it holds no lock while it waits. A `LaunchTurn` takes their place: a session has
 (a profile with a shared browser has one in all), and the next one waits for it with nothing held, at
 most 40 s, then it is answered `busy`.
 
-1. The turn is taken under the `managed_sessions` slot (5) and `lifecycle_lock` (10), if the session
+1. The turn is taken under the session slot (5) and `lifecycle_lock` (10), if the session
    is live and the profile enabled.
 2. An existing lease is looked up in the bookkeeping (35) and the manager (30), one at a time. The
    wait for a reconnecting worker (`await_reattach`) parks on the readiness condvar (72) with nothing
@@ -241,14 +242,14 @@ lock (45) and `reload_lock` (68) are released: it takes the escalation mutex (80
 withdraws the prompts (82).
 
 **Pre-requests** (`PrincipalRequest::RequestAccess`, ADR 0014 amendment section 2.3;
-`runtime/pre_request.rs`). The handler releases the `managed_sessions` slot (5) first. It reads
+`runtime/pre_request.rs`). The handler releases the session slot (5) first. It reads
 `agent_config` (45), resolves (policy 70, view 71) and, for `register`, the profile's
 `shared_browsers` bookkeeping (35), one at a time. `EscalationService::pre_request` then follows
 `join_or_create` exactly (view 71 through the grant writer, writer 64 for the revoke token, the
 escalation mutex 80 twice, the audit gate 90 with nothing held) and attaches a detached waiter: no
 thread parks on the escalation. A requester that waits (`wait_pre_request`) parks on the escalation
 condvar holding nothing else, wakes at least every 250 ms, and checks its session with the
-escalation mutex released by taking the `managed_sessions` slot (5) alone. Deadlines and token
+escalation mutex released by taking the session slot (5) alone. Deadlines and token
 lifetimes are enforced by `sweep_pre_requests` (the runtime loop, about every 50 ms, and every
 pre-request call): escalation mutex, then prompt withdrawals and audit records after it is released.
 After the request is admitted, `pre_request_while` checks the session with no lock held and, if it
@@ -284,6 +285,42 @@ The order is unchanged.
 The admin `browser launch` (`handle_launch_browser`) asks the registry (50) whether a live bearer is
 bound to the lease it found. A live lease with none (a revocation is closing it) is closed there and
 a fresh browser launched.
+
+## The set of profiles
+
+`ProfileSet` (46) gives out references. Whoever has one can take the locks of the profile, wait for a
+browser, or wait for Vault, and holds up nobody who wants another profile.
+
+```mermaid
+sequenceDiagram
+    participant R as A request
+    participant S as ProfileSet (46)
+    participant D as Whoever removes profiles
+    R->>S: get("one")
+    S-->>R: a reference to the profile
+    Note over R: works with the profile,<br/>with the set unlocked
+    D->>S: remove_unused()
+    Note over S: "one" has a reference: it stays
+    R->>S: the reference is dropped
+    D->>S: remove_unused()
+    Note over S: no reference, no session, no browser:<br/>"one" is taken out
+    S-->>D: the profile
+    R->>S: get("one")
+    S-->>R: nothing: not found
+```
+
+- A profile is taken out only under the write lock, and only if the set has the only reference to it
+  (`Arc::get_mut`). A new reference needs the read lock. So no request ever works with a profile that has
+  left the set, and a session or browser cannot start in one.
+- With the only reference, `remove_unused` looks into the profile without its locks (`Mutex::get_mut`). So it
+  takes none under 46.
+- That holds for whoever keeps the reference as long as it uses a part of the profile. Two kinds of
+  objects outlive it. A session is in the slot (5) of its profile, and a browser in its bookkeeping (35):
+  a profile with one of them stays. A sign context (50) has the storage and the operation lock of the profile,
+  not the profile: it ends with its browser, and what still runs then fails at the re-check before the key is used
+  (rule 6).
+- A browser that an administrator launched is only in `browser_manager` (30). Whoever removes profiles that can
+  have one holds the manager meanwhile, and leaves those that have a lease in it.
 
 ## Fixed in P5
 

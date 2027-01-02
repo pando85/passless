@@ -68,6 +68,7 @@ mod gates;
 mod interception;
 mod launches;
 mod pre_request;
+mod profile_set;
 mod sites;
 
 /// Connections of all principal sockets handled at once; the administrative socket has its own
@@ -753,6 +754,9 @@ pub struct ProfileRuntime {
     pub profile_id: ProfileId,
     pub uid: u32,
     pub gid: u32,
+    pub sessions: Mutex<Vec<ManagedPrincipalSession>>,
+    /// Connections of its socket that are handled now.
+    connections: AtomicUsize,
     /// Held for short sections only: it makes the launches and the two maps of browsers below
     /// change together.
     pub lifecycle_lock: Mutex<()>,
@@ -1306,7 +1310,7 @@ impl WorkerTracker {
 struct WorkerSlot {
     runtime: Arc<AgentRuntime>,
     /// The profile of a principal connection; `None` for an administrative one.
-    profile: Option<ProfileId>,
+    profile: Option<Arc<ProfileRuntime>>,
 }
 
 impl Drop for WorkerSlot {
@@ -1315,9 +1319,7 @@ impl Drop for WorkerSlot {
             None => self.runtime.admin_workers.release(),
             Some(profile) => {
                 self.runtime.principal_workers.release();
-                if let Some(connections) = self.runtime.profile_connections.get(profile) {
-                    decrement(connections);
-                }
+                decrement(&profile.connections);
             }
         }
     }
@@ -1386,8 +1388,7 @@ pub struct AgentRuntime {
     audit_gate: Arc<AuditGate>,
     policy_runtime: Arc<PolicyRuntime>,
     browser_manager: Arc<Mutex<BrowserProcessManager>>,
-    profiles: BTreeMap<ProfileId, ProfileRuntime>,
-    managed_sessions: BTreeMap<ProfileId, Mutex<Vec<ManagedPrincipalSession>>>,
+    profiles: profile_set::ProfileSet,
     completed_sessions: Mutex<BTreeMap<String, CompletedSession>>,
     shutdown: Arc<AtomicBool>,
     shutdown_requested: AtomicBool,
@@ -1397,7 +1398,6 @@ pub struct AgentRuntime {
     admin_workers: WorkerTracker,
     principal_workers: WorkerTracker,
     /// Principal connections being handled, by profile.
-    profile_connections: BTreeMap<ProfileId, AtomicUsize>,
     pending_waits: Mutex<Vec<PendingWait>>,
     daemon_uid: u32,
     daemon_gid: u32,
@@ -1865,7 +1865,7 @@ impl AgentRuntime {
             TransportOptions::from_env(),
         );
 
-        let mut profiles = BTreeMap::new();
+        let mut profiles = Vec::new();
 
         for (((name, profile), resolved), browser_resolved) in agent_config
             .profiles
@@ -1911,48 +1911,34 @@ impl AgentRuntime {
                 super::lock_order::LockLevel::Storage,
             )
             .outdated();
-            profiles.insert(
-                profile_id.clone(),
-                ProfileRuntime {
-                    profile_name: name.clone(),
-                    profile_id: profile_id.clone(),
-                    uid: resolved.uid,
-                    gid: resolved.gid,
-                    lifecycle_lock: Mutex::new(()),
-                    launches: launches::Launches::default(),
-                    security_config: security_config.clone(),
-                    operation_lock: backend.operation_lock.clone(),
-                    mode: profile.mode,
-                    backend_kind: profile_backend_kind(
-                        human_backend_kind,
-                        profile.storage.as_ref(),
-                    ),
-                    profile_config: profile.clone(),
-                    active_browser: Mutex::new(HashMap::new()),
-                    shared_browsers: Mutex::new(HashMap::new()),
-                    daemon_uid,
-                    daemon_gid,
-                    browser_uid,
-                    browser_gid,
-                    enabled: AtomicBool::new(true),
-                    credential_storage: backend.credential_storage.clone(),
-                    outdated,
-                    backend,
-                },
-            );
+            profiles.push(ProfileRuntime {
+                profile_name: name.clone(),
+                profile_id: profile_id.clone(),
+                uid: resolved.uid,
+                gid: resolved.gid,
+                sessions: Mutex::new(Vec::new()),
+                connections: AtomicUsize::new(0),
+                lifecycle_lock: Mutex::new(()),
+                launches: launches::Launches::default(),
+                security_config: security_config.clone(),
+                operation_lock: backend.operation_lock.clone(),
+                mode: profile.mode,
+                backend_kind: profile_backend_kind(human_backend_kind, profile.storage.as_ref()),
+                profile_config: profile.clone(),
+                active_browser: Mutex::new(HashMap::new()),
+                shared_browsers: Mutex::new(HashMap::new()),
+                daemon_uid,
+                daemon_gid,
+                browser_uid,
+                browser_gid,
+                enabled: AtomicBool::new(true),
+                credential_storage: backend.credential_storage.clone(),
+                outdated,
+                backend,
+            });
         }
 
         info!("Agent runtime started with {} profile(s)", profiles.len());
-
-        let mut managed_sessions = BTreeMap::new();
-        for profile_id in profiles.keys() {
-            managed_sessions.insert(profile_id.clone(), Mutex::new(Vec::new()));
-        }
-
-        let profile_connections = managed_sessions
-            .keys()
-            .map(|profile_id| (profile_id.clone(), AtomicUsize::new(0)))
-            .collect();
 
         let sync = super::sync::SyncService::new(
             encryption_keys,
@@ -1967,8 +1953,7 @@ impl AgentRuntime {
             audit_gate,
             policy_runtime,
             browser_manager,
-            profiles,
-            managed_sessions,
+            profiles: profile_set::ProfileSet::new(profiles),
             completed_sessions: Mutex::new(BTreeMap::new()),
             shutdown: shutdown.clone(),
             shutdown_requested: AtomicBool::new(false),
@@ -1976,7 +1961,6 @@ impl AgentRuntime {
             loops: Mutex::new(Vec::new()),
             admin_workers: WorkerTracker::new(ADMIN_CONNECTIONS),
             principal_workers: WorkerTracker::new(PRINCIPAL_CONNECTIONS),
-            profile_connections,
             pending_waits: Mutex::new(Vec::new()),
             daemon_uid,
             daemon_gid,
@@ -2013,7 +1997,7 @@ impl AgentRuntime {
 
     /// What an earlier daemon could not delete of its browsers. Not waited for: it can be much.
     fn remove_browser_leftovers(&self) {
-        let roots: BTreeSet<(PathBuf, u32)> = (self.profiles.values())
+        let roots: BTreeSet<(PathBuf, u32)> = (self.profiles.all().iter())
             .map(|profile| {
                 let root = profile.profile_config.browser_runtime_root.clone();
                 (
@@ -2046,7 +2030,7 @@ impl AgentRuntime {
     /// Accepts connections, on a thread that takes no lock of the runtime: the runtime loop can wait
     /// for a browser to end, and a revocation must not wait with it.
     fn accept_loop(self: &Arc<Self>) {
-        let mut profiles: std::collections::VecDeque<&ProfileId> = self.profiles.keys().collect();
+        let mut first = 0usize;
         while !self.shutdown.load(Ordering::Acquire) {
             // Whether there may be more.
             let accept_all = |accept: &dyn Fn() -> Result<bool, String>| {
@@ -2060,11 +2044,13 @@ impl AgentRuntime {
             let more = accept_all(&|| self.accept_and_dispatch_admin());
             // Another profile is first each time: with all connections in use, each of them gets
             // its share of those that become free.
+            let mut profiles = self.profiles.all();
             if !profiles.is_empty() {
-                profiles.rotate_left(1);
+                first = (first + 1) % profiles.len();
+                profiles.rotate_left(first);
             }
-            for profile_id in &profiles {
-                accept_all(&|| self.accept_and_dispatch_principal(profile_id));
+            for profile in profiles {
+                accept_all(&|| self.accept_and_dispatch_principal(&profile));
             }
 
             self.admin_workers.reap_finished();
@@ -2138,7 +2124,8 @@ impl AgentRuntime {
         let profiles = self.manager().open_profiles();
         let roots: BTreeSet<_> = self
             .profiles
-            .values()
+            .all()
+            .iter()
             .map(|profile| browser_runtime_root(&profile.profile_config))
             .collect();
         DaemonMetrics {
@@ -2244,11 +2231,9 @@ impl AgentRuntime {
 
     fn accept_and_dispatch_principal(
         self: &Arc<Self>,
-        profile_id: &ProfileId,
+        profile: &Arc<ProfileRuntime>,
     ) -> Result<bool, String> {
-        let Some(connections) = self.profile_connections.get(profile_id) else {
-            return Ok(false);
-        };
+        let connections = &profile.connections;
         if descriptors_low() || !try_increment(connections, PRINCIPAL_CONNECTIONS_PER_PROFILE) {
             return Ok(false);
         }
@@ -2258,8 +2243,9 @@ impl AgentRuntime {
         }
         let slot = WorkerSlot {
             runtime: Arc::clone(self),
-            profile: Some(profile_id.clone()),
+            profile: Some(Arc::clone(profile)),
         };
+        let profile_id = &profile.profile_id;
         let client_fd = match self.ipc_server.accept_principal_connection(profile_id) {
             Ok(Some(fd)) => fd,
             Ok(None) => return Ok(false),
@@ -2290,15 +2276,16 @@ impl AgentRuntime {
     fn total_credential_count(&self) -> u32 {
         distinct_credential_count(
             self.profiles
-                .values()
+                .all()
+                .iter()
                 .map(|profile| &profile.backend.credential_storage),
         )
     }
 
     fn active_session_count(&self, profile_id: &ProfileId) -> usize {
-        self.managed_sessions
+        self.profiles
             .get(profile_id)
-            .and_then(|slot| slot.lock().ok().map(|sessions| sessions.len()))
+            .and_then(|profile| profile.sessions.lock().ok().map(|sessions| sessions.len()))
             .unwrap_or(0)
     }
 
@@ -2338,7 +2325,7 @@ impl AgentRuntime {
             .collect();
         let mut lease_ids = Vec::new();
         for (profile_id, session_id) in ended {
-            let Some(profile) = self.profiles.get(*profile_id) else {
+            let Some(profile) = self.profiles.get(profile_id) else {
                 continue;
             };
             let _lifecycle = super::lock_order::lock(
@@ -2350,7 +2337,7 @@ impl AgentRuntime {
                 self.sign_registry.revoke_registration(bearer);
             }
             lease_ids.extend(created.leases);
-            lease_ids.extend(self.forget_browser_of_session(profile, session_id));
+            lease_ids.extend(self.forget_browser_of_session(&profile, session_id));
         }
         let mut browsers =
             take_revoked(&mut self.manager(), &lease_ids, RevokeReason::PrincipalExit);
@@ -2512,9 +2499,9 @@ impl AgentRuntime {
 
     /// Close the browsers of `profiles` all at once, also those an administrator launched, and cancel
     /// the launches under way.
-    fn close_browsers_of_profiles<'a>(
+    fn close_browsers_of_profiles(
         &self,
-        profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
+        profiles: impl IntoIterator<Item = Arc<ProfileRuntime>>,
         reason: RevokeReason,
     ) {
         self.close_cancelled(&mut self.take_browsers_of_profiles(profiles, None), reason);
@@ -2522,9 +2509,9 @@ impl AgentRuntime {
 
     /// Take the browsers of `profiles` out of the bookkeeping and cancel the launches under way. The
     /// sessions of profiles that stay enabled are told `why`.
-    fn take_browsers_of_profiles<'a>(
+    fn take_browsers_of_profiles(
         &self,
-        profiles: impl IntoIterator<Item = &'a ProfileRuntime>,
+        profiles: impl IntoIterator<Item = Arc<ProfileRuntime>>,
         why: Option<BrowserEnd>,
     ) -> launches::Cancelled {
         let mut all = launches::Cancelled::default();
@@ -2561,7 +2548,7 @@ impl AgentRuntime {
     /// Drop expired decrypted credentials from the stores the profiles own, which would otherwise
     /// stay in memory until the next use. The daemon's own store is cleaned by the main loop.
     pub fn cleanup_profile_caches(&self) {
-        for profile in self.profiles.values().filter(|p| !p.backend.is_human()) {
+        for profile in self.profiles.all().iter().filter(|p| !p.backend.is_human()) {
             // A store in use, perhaps waiting for the network, must not delay the others.
             if let Some(mut storage) =
                 crate::storage::try_lock_shared_storage(&profile.backend.credential_storage)
@@ -2602,7 +2589,7 @@ impl AgentRuntime {
 
         self.shutdown_all_sessions();
 
-        self.close_browsers_of_profiles(self.profiles.values(), RevokeReason::DaemonShutdown);
+        self.close_browsers_of_profiles(self.profiles.all(), RevokeReason::DaemonShutdown);
         // Bounded: one that waits for Vault must not cost the records below.
         let deadline = Instant::now() + WORKER_STOP_GRACE;
         self.admin_workers.join_until(deadline);
@@ -2635,7 +2622,7 @@ impl AgentRuntime {
     /// [`Self::forget_lease_in_profiles`]. The sessions of the browser are told `why` when they ask for
     /// one again.
     fn forget_lease(&self, lease_id: &BrowserLeaseId, why: Option<BrowserEnd>) {
-        for profile in self.profiles.values() {
+        for profile in self.profiles.all() {
             if let Ok(mut active) = profile.active_browser.lock() {
                 active.retain(|_, lease| lease.outlives(lease_id, why));
             }
@@ -2852,18 +2839,13 @@ impl AgentRuntime {
         check_descriptors()?;
         self.audit_gate.begin(profile_id, external_principal)?;
 
-        let session_slot = self.managed_sessions.get(profile_id).ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                format!("no session collection for profile '{}'", profile_id),
-                RecommendedAction::Abort,
-            )
-        })?;
-        let mut sessions =
-            super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+        let mut sessions = super::lock_order::lock(
+            &profile.sessions,
+            super::lock_order::LockLevel::ManagedSession,
+        );
         // Under the slot: whoever disables the profile, or stops the daemon, ends the sessions that
         // are in it afterwards.
-        require_enabled(profile_id, profile)?;
+        require_enabled(profile_id, &profile)?;
         if self.shutdown.load(Ordering::Acquire) {
             return Err(ProtocolError::new(
                 ErrorCode::Busy,
@@ -2946,7 +2928,7 @@ impl AgentRuntime {
         let session_id = PrincipalSessionId::new();
         let now = Instant::now();
         let ttl_secs = self
-            .live_profile_config(profile)
+            .live_profile_config(&profile)
             .max_session_ttl
             .map(|ttl| ttl.as_secs())
             .unwrap_or(3600);
@@ -3015,15 +2997,17 @@ impl AgentRuntime {
         &self,
         profile_id: &ProfileId,
     ) -> Result<AdminResponse, ProtocolError> {
-        let session_slot = self.managed_sessions.get(profile_id).ok_or_else(|| {
+        let profile = self.profiles.get(profile_id).ok_or_else(|| {
             ProtocolError::new(
                 ErrorCode::NotFound,
-                format!("no session collection for profile '{}'", profile_id),
+                format!("profile '{}' not found", profile_id),
                 RecommendedAction::FixRequest,
             )
         })?;
-        let mut sessions =
-            super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+        let mut sessions = super::lock_order::lock(
+            &profile.sessions,
+            super::lock_order::LockLevel::ManagedSession,
+        );
         if sessions.is_empty() {
             return Err(ProtocolError::new(
                 ErrorCode::NotFound,
@@ -3078,7 +3062,8 @@ impl AgentRuntime {
         &self,
         session_id: &PrincipalSessionId,
     ) -> Result<AdminResponse, ProtocolError> {
-        for (profile_id, session_slot) in &self.managed_sessions {
+        for profile in self.profiles.all() {
+            let session_slot = &profile.sessions;
             let mut sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             let Some(pos) = sessions
@@ -3110,9 +3095,7 @@ impl AgentRuntime {
             );
             drop(sessions);
             let (exit_code, signal) = exit_parts(Some(status));
-            if let Some(profile) = self.profiles.get(profile_id) {
-                self.cleanup_browser_for_session(profile, session_id);
-            }
+            self.cleanup_browser_for_session(&profile, session_id);
             self.audit_principal_exit(&managed, Some(status), SessionEndReason::Exited);
             return Ok(AdminResponse::PrincipalWait(PrincipalWaitResponse {
                 running: false,
@@ -3170,11 +3153,9 @@ impl AgentRuntime {
     }
 
     fn reap_expired_sessions(&self) {
-        let ended = Self::take_ended_sessions(
-            &self.managed_sessions,
-            &self.completed_sessions,
-            Instant::now(),
-        );
+        let profiles = self.profiles.all();
+        let slots = profiles.iter().map(|p| (&p.profile_id, &p.sessions));
+        let ended = Self::take_ended_sessions(slots, &self.completed_sessions, Instant::now());
         if ended.is_empty() {
             return;
         }
@@ -3199,13 +3180,13 @@ impl AgentRuntime {
     /// by [`Self::end_session_in_slot`]. The sessions stay alive (their processes unkilled) until
     /// the caller kills or drops them, so a client that sees the process go can always ask why
     /// (`SessionEnd`).
-    fn take_ended_sessions(
-        managed_sessions: &BTreeMap<ProfileId, Mutex<Vec<ManagedPrincipalSession>>>,
+    fn take_ended_sessions<'a>(
+        slots: impl IntoIterator<Item = (&'a ProfileId, &'a Mutex<Vec<ManagedPrincipalSession>>)>,
         completed_sessions: &Mutex<BTreeMap<String, CompletedSession>>,
         now: Instant,
     ) -> Vec<EndedSession> {
         let mut ended = Vec::new();
-        for (profile_id, session_slot) in managed_sessions {
+        for (profile_id, session_slot) in slots {
             let mut sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             let mut index = 0;
@@ -3293,7 +3274,7 @@ impl AgentRuntime {
     }
 
     /// The `principal.exit` record of `managed`, written once, when the session has left
-    /// `managed_sessions` and its browsers are cleaned up. Takes only the audit gate.
+    /// its slot and its browsers are cleaned up. Takes only the audit gate.
     fn audit_principal_exit(
         &self,
         managed: &ManagedPrincipalSession,
@@ -3369,9 +3350,11 @@ impl AgentRuntime {
         &self,
         session_id: &PrincipalSessionId,
     ) -> Result<AdminResponse, ProtocolError> {
-        for session_slot in self.managed_sessions.values() {
-            let sessions =
-                super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+        for profile in self.profiles.all() {
+            let sessions = super::lock_order::lock(
+                &profile.sessions,
+                super::lock_order::LockLevel::ManagedSession,
+            );
             if sessions
                 .iter()
                 .any(|managed| managed.session_id == *session_id)
@@ -3413,11 +3396,11 @@ impl AgentRuntime {
 
     fn shutdown_all_sessions(&self) {
         let mut ending = Vec::new();
-        for session_slot in self.managed_sessions.values() {
+        for profile in self.profiles.all() {
             ending.extend(Self::end_all_sessions_in_slot(
                 &self.completed_sessions,
                 &mut super::lock_order::lock(
-                    session_slot,
+                    &profile.sessions,
                     super::lock_order::LockLevel::ManagedSession,
                 ),
                 SessionEndReason::DaemonShutdown,
@@ -3775,7 +3758,8 @@ impl AgentRuntime {
         let generation = self.policy_runtime.current_generation();
         let profiles: Vec<passless_core::agent::ProfileSummary> = self
             .profiles
-            .values()
+            .all()
+            .iter()
             .map(|p| {
                 let mode_str = format!("{:?}", p.mode);
                 passless_core::agent::ProfileSummary {
@@ -3834,7 +3818,7 @@ impl AgentRuntime {
             )
         })?;
 
-        let report = self.build_profile_report(profile_id, profile, ReportAudience::Admin);
+        let report = self.build_profile_report(profile_id, &profile, ReportAudience::Admin);
         Ok(AdminResponse::ProfileCheck(report))
     }
 
@@ -3979,15 +3963,11 @@ impl AgentRuntime {
         report
     }
 
-    /// The own store of `profile_id`, for [`Self::handle_unlock_profile`].
-    fn own_store(
-        &self,
-        profile_id: &ProfileId,
-    ) -> Result<&Arc<Mutex<Box<dyn CredentialStorage>>>, ProtocolError> {
+    /// `profile_id`, which has a store of its own, for [`Self::handle_unlock_profile`].
+    fn with_own_store(&self, profile_id: &ProfileId) -> Result<Arc<ProfileRuntime>, ProtocolError> {
         self.profiles
             .get(profile_id)
             .filter(|profile| !profile.backend.is_human())
-            .map(|profile| &profile.backend.credential_storage)
             .ok_or_else(|| {
                 ProtocolError::new(
                     ErrorCode::NotFound,
@@ -4002,8 +3982,8 @@ impl AgentRuntime {
         profile_id: &ProfileId,
         user_token: &str,
     ) -> Result<AdminResponse, ProtocolError> {
-        let store = self.own_store(profile_id)?;
-        let credentials = crate::storage::lock_shared_storage(store)
+        let profile = self.with_own_store(profile_id)?;
+        let credentials = crate::storage::lock_shared_storage(&profile.credential_storage)
             .unlock(user_token)
             .map_err(|e| {
                 warn!("profile '{profile_id}' was not unlocked: {e}");
@@ -4016,7 +3996,8 @@ impl AgentRuntime {
     }
 
     fn handle_lock_profile(&self, profile_id: &ProfileId) -> Result<AdminResponse, ProtocolError> {
-        crate::storage::lock_shared_storage(self.own_store(profile_id)?).lock();
+        let profile = self.with_own_store(profile_id)?;
+        crate::storage::lock_shared_storage(&profile.credential_storage).lock();
         Ok(AdminResponse::ProfileLocked)
     }
 
@@ -4042,7 +4023,7 @@ impl AgentRuntime {
                 RecommendedAction::FixRequest,
             ));
         }
-        require_enabled(profile_id, profile)?;
+        require_enabled(profile_id, &profile)?;
         let own = !profile.backend.is_human();
         let store = super::sync::SyncStore {
             profile_id,
@@ -4141,12 +4122,12 @@ impl AgentRuntime {
     /// End the processes of all sessions of a profile whose `enabled` is false already. The caller
     /// closes the browsers and audits the ends.
     fn end_sessions_of_disabled(&self, profile_id: &ProfileId) -> Vec<ManagedPrincipalSession> {
-        let ending = match self.managed_sessions.get(profile_id) {
+        let ending = match self.profiles.get(profile_id) {
             // Recorded before the processes are killed, so their ends always have a reason.
-            Some(session_slot) => Self::end_all_sessions_in_slot(
+            Some(profile) => Self::end_all_sessions_in_slot(
                 &self.completed_sessions,
                 &mut super::lock_order::lock(
-                    session_slot,
+                    &profile.sessions,
                     super::lock_order::LockLevel::ManagedSession,
                 ),
                 SessionEndReason::ProfileDisabled,
@@ -4174,7 +4155,7 @@ impl AgentRuntime {
             )
         })?;
 
-        require_enabled(profile_id, profile)?;
+        require_enabled(profile_id, &profile)?;
 
         let generation = self.policy_runtime.current_generation();
         let snapshot = generation.find_snapshot(profile_id).ok_or_else(|| {
@@ -4302,9 +4283,8 @@ impl AgentRuntime {
                 .profiles_missing_in(&config)
                 .iter()
                 .filter_map(|name| {
-                    self.profiles
-                        .values()
-                        .find(|p| p.profile_id.as_str() == name)
+                    let mut profiles = self.profiles.all().into_iter();
+                    profiles.find(|p| p.profile_id.as_str() == name)
                 })
                 .collect();
             // No new session from now on, also not by `profile enable`, which looks at the
@@ -4426,7 +4406,7 @@ impl AgentRuntime {
     }
 
     fn require_profile(&self, profile_id: &ProfileId) -> Result<(), ProtocolError> {
-        if self.profiles.contains_key(profile_id) {
+        if self.profiles.contains(profile_id) {
             Ok(())
         } else {
             Err(ProtocolError::new(
@@ -4565,7 +4545,7 @@ impl AgentRuntime {
         let mut all_credentials = Vec::new();
         let mut problems = Vec::new();
 
-        for profile in self.profiles.values() {
+        for profile in self.profiles.all() {
             let filter = if let Some(rp) = rp_id {
                 // Only RPs the profile has a rule for (exact, or through the wildcard).
                 if self
@@ -4618,7 +4598,7 @@ impl AgentRuntime {
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
         let mut unreadable = None;
-        for profile in self.profiles.values() {
+        for profile in self.profiles.all() {
             let is_in_profile = profile
                 .profile_config
                 .credential_refs
@@ -4682,7 +4662,7 @@ impl AgentRuntime {
             let _ = self.policy_runtime.revoke_grant_by_id(grant_id);
         }
 
-        self.close_browsers_of_profiles(self.profiles.values(), RevokeReason::AdminRevoked);
+        self.close_browsers_of_profiles(self.profiles.all(), RevokeReason::AdminRevoked);
 
         let revoke_event =
             super::audit_events::AdminCredentialRevokeBuilder::new(credential_ref.clone()).build();
@@ -4699,9 +4679,9 @@ impl AgentRuntime {
         &self,
         credential_ref: &passless_core::agent::CredentialRef,
     ) -> Result<AdminResponse, ProtocolError> {
-        let isolated = self
-            .profiles
-            .values()
+        let profiles = self.profiles.all();
+        let isolated = profiles
+            .iter()
             .filter(|profile| profile.mode == AgentMode::Isolated);
         let stores = isolated.map(|profile| ProfileStore {
             profile_id: &profile.profile_id,
@@ -4719,7 +4699,7 @@ impl AgentRuntime {
     ) -> Result<AdminResponse, ProtocolError> {
         let found_isolated = false;
 
-        for profile in self.profiles.values() {
+        for profile in self.profiles.all() {
             if profile.mode != AgentMode::Isolated {
                 continue;
             }
@@ -4918,7 +4898,8 @@ impl AgentRuntime {
             .as_secs();
 
         let mut sessions_out = Vec::new();
-        for (profile_id, session_slot) in &self.managed_sessions {
+        for profile in self.profiles.all() {
+            let (profile_id, session_slot) = (&profile.profile_id, &profile.sessions);
             if let Some(filter) = profile_filter
                 && profile_id != filter
             {
@@ -4959,7 +4940,8 @@ impl AgentRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        for (profile_id, session_slot) in &self.managed_sessions {
+        for profile in self.profiles.all() {
+            let (profile_id, session_slot) = (&profile.profile_id, &profile.sessions);
             let sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             if let Some(managed) = sessions
@@ -4997,7 +4979,8 @@ impl AgentRuntime {
         &self,
         session_id: &PrincipalSessionId,
     ) -> Result<AdminResponse, ProtocolError> {
-        for (profile_id, session_slot) in &self.managed_sessions {
+        for profile in self.profiles.all() {
+            let (profile_id, session_slot) = (&profile.profile_id, &profile.sessions);
             let mut sessions =
                 super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
             if let Some(pos) = sessions
@@ -5045,12 +5028,12 @@ impl AgentRuntime {
         // No key is used for a session of before once this returns.
         self.policy_runtime.bump_all_revocation_epochs();
         let mut ending = Vec::new();
-        for session_slot in self.managed_sessions.values() {
+        for profile in self.profiles.all() {
             // Recorded before the processes are killed, so their ends always have a reason.
             ending.extend(Self::end_all_sessions_in_slot(
                 &self.completed_sessions,
                 &mut super::lock_order::lock(
-                    session_slot,
+                    &profile.sessions,
                     super::lock_order::LockLevel::ManagedSession,
                 ),
                 SessionEndReason::Revoked,
@@ -5060,7 +5043,8 @@ impl AgentRuntime {
             managed.session.kill();
         }
         let cut_off = self.cut_off_sessions(&ended_ids(&ending));
-        let profiles: Vec<ProfileId> = self.profiles.keys().cloned().collect();
+        let profiles = self.profiles.all();
+        let profiles: Vec<ProfileId> = profiles.iter().map(|p| p.profile_id.clone()).collect();
         // What no session of an agent is behind, such as a browser that an administrator launched.
         for profile in &profiles {
             self.escalation.cancel_profile(profile);
@@ -5160,8 +5144,8 @@ impl AgentRuntime {
             )
         })?;
 
-        let turn = self.launch_turn(profile_id, profile, None)?;
-        let result = self.launch_admin_browser(profile_id, profile, start_url, &turn);
+        let turn = self.launch_turn(profile_id, &profile, None)?;
+        let result = self.launch_admin_browser(profile_id, &profile, start_url, &turn);
         if result.is_err() && turn.is_cancelled() {
             // Whatever step found it first.
             return Err(browser_ensure::launch_cancelled());
@@ -5707,6 +5691,8 @@ impl PrincipalHandler for AgentRuntime {
             )
         })?;
 
+        // The reference of above lasts as long as the request.
+        let profile: &ProfileRuntime = &profile;
         require_enabled(&profile_id, profile)?;
 
         if cred.uid != profile.uid || cred.gid != profile.gid {
@@ -5717,16 +5703,10 @@ impl PrincipalHandler for AgentRuntime {
             ));
         }
 
-        let session_slot = self.managed_sessions.get(&profile_id).ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::Unauthorized,
-                format!("no active launcher session for profile '{}'", profile_id),
-                RecommendedAction::Abort,
-            )
-        })?;
-
-        let sessions =
-            super::lock_order::lock(session_slot, super::lock_order::LockLevel::ManagedSession);
+        let sessions = super::lock_order::lock(
+            &profile.sessions,
+            super::lock_order::LockLevel::ManagedSession,
+        );
         let supplied_capability = SessionCapability::from_bytes(*capability_proof.as_bytes());
         let managed = sessions
             .iter()
@@ -5875,7 +5855,7 @@ impl PrincipalHandler for AgentRuntime {
                     profile,
                 )?;
                 // A shared browser outlives the session that asked.
-                self.live_session_slot(&profile_id, profile, &session_id)?;
+                self.live_session_slot(profile, &session_id)?;
                 Ok(response)
             }
             PrincipalRequest::RequestAccess {
@@ -6128,6 +6108,7 @@ mod tests {
     use crate::storage::tests::{BOTH_ORDERS, Damaged};
 
     mod over_limit;
+    mod profile_set;
     mod quota;
     mod reload;
     mod session_end;
