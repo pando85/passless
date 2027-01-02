@@ -11,7 +11,7 @@
 # Renovate. The Chromium revision is the one the locked `playwright-core` (a dependency of
 # `@playwright/mcp`) pins: bumping `@playwright/mcp` updates the browser too.
 
-ARG RUST_IMAGE=rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+ARG RUST_IMAGE=rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
 ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 # The Debian release of NODE_IMAGE: the runtime takes only the `node` binary from NODE_IMAGE.
 ARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
