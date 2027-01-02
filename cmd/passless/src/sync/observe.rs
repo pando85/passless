@@ -135,6 +135,11 @@ impl CredentialStorage for Observed {
         self.inner.count_credentials()
     }
 
+    #[cfg(feature = "agent")]
+    fn count_now(&mut self) -> Result<usize> {
+        self.inner.count_now()
+    }
+
     fn count_for_rp(&self, rp_id: &str) -> Option<usize> {
         self.inner.count_for_rp(rp_id)
     }

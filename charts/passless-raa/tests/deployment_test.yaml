@@ -119,12 +119,25 @@ tests:
     set: {runSize: 2Gi}
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: run, emptyDir: {medium: Memory, sizeLimit: 2Gi}}}
-  - it: Has no limits for the volumes on disk by default
+  - it: Has temporary files in memory, with a size
+    template: templates/deployment.yaml
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: tmp, emptyDir: {medium: Memory, sizeLimit: 512Mi}}}
+  - it: Has more room for the temporary files of more sessions, also without the value
+    template: templates/deployment.yaml
+    set: {tmpSize: null, gateway.maxSessions: 20}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: tmp, emptyDir: {medium: Memory, sizeLimit: 1280Mi}}}
+  - it: Takes another size for the temporary files
+    template: templates/deployment.yaml
+    set: {tmpSize: 2Gi}
+    asserts:
+      - contains: {path: spec.template.spec.volumes, content: {name: tmp, emptyDir: {medium: Memory, sizeLimit: 2Gi}}}
+  - it: Has no limit for /data by default
     template: templates/deployment.yaml
     set: {persistence.enabled: false, persistence.keep: false}
     asserts:
       - contains: {path: spec.template.spec.volumes, content: {name: data, emptyDir: {}}}
-      - contains: {path: spec.template.spec.volumes, content: {name: tmp, emptyDir: {}}}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
   - it: Takes a size for /data
     template: templates/deployment.yaml

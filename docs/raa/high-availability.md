@@ -217,12 +217,12 @@ of them (8), and a user `gateway.maxSessionsPerUser` (4) on each pod.
 
 ```text
 pods            = sessions at the same time / gateway.maxSessions, rounded up, + 1 for a pod that is missing
-memory of a pod = gateway.maxSessions x memory of a session (300 MB; 500 with large sites, 800 after many of them) + 1 GB
+memory of a pod = gateway.maxSessions x memory of a session (300 MB; 500 with large sites, 800 after many of them) + 1.5 GB
 room for them   = 2 x pods x memory of a pod
 ```
 
-For example, 20 sessions at the same time with 8 on each pod: 3 pods, and one more, are 4. With 5 GB for each pod they
-need 20 GB, and room for 40 GB during an update.
+For example, 20 sessions at the same time with 8 on each pod: 3 pods, and one more, are 4. With 5.5 GB for each pod they
+need 22 GB, and room for 44 GB during an update.
 
 - **Why twice?** Pods that drain keep their browsers and their memory while the new ones already run. **If you update
   again within `drainTimeout`, there are three generations.** A `ResourceQuota` must allow for it too. A new pod that

@@ -11,7 +11,7 @@
 // RAA_URL        gateway MCP endpoint
 // RAA_TOKEN      bearer token (its server: playwright or chrome-devtools)
 // RAA_CONTAINER  the RAA container, to find the browser's CDP port (docker exec ... /proc/net/tcp)
-// RAA_CDP_EXPOSE port (default) or pipe: the profile's browser_cdp_expose
+// RAA_CDP_EXPOSE pipe (default) or port: the profile's browser_cdp_expose
 // RP_ORIGIN      an allowed page, opened first so that the browser runs
 
 const { execFileSync } = require('node:child_process');

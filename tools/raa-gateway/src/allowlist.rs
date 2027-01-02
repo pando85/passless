@@ -208,6 +208,7 @@ pub const PLAYWRIGHT_DENIED_ARGUMENTS: &[(&str, &str)] = &[
     ("browser_run_code_unsafe", "filename"),
     ("browser_file_upload", "paths"),
     ("browser_drop", "paths"),
+    ("browser_route", "bodyFile"),
 ];
 
 /// Playwright MCP arguments that open a URL (`browser_tabs` with `action: "new"`). `passless_sign_in` opens

@@ -254,7 +254,8 @@ Each session is a browser. What websites store in it, and its cache, are in a vo
 | `gateway.maxSessions` | 8 | Browsers at the same time |
 | `passless.browserProfileMib` | 128 | MiB that each may take there. One that takes more is ended, and its agent is told why |
 | `runSize` | empty | Size of the volume. Empty: the limit above for each session, and for at least eight |
-| `resources.limits.memory` | none | For the whole pod, with this volume in it. We suggest 8Gi for eight sessions |
+| `tmpSize` | empty | Size of `/tmp`, in memory too, with the temporary files of the MCP servers. Empty: 64 MiB for each session, and for at least eight |
+| `resources.limits.memory` | none | For the whole pod, with these volumes in it. We suggest 8Gi for eight sessions |
 
 If your agents use a site that keeps a lot offline, such as a map or a mail program, raise `browserProfileMib`. The volume then grows
 with it, unless `runSize` is set. [What the limit does, and what not](https://github.com/pando85/passless/blob/master/docs/raa/security.md#the-space-of-a-browser),
@@ -382,7 +383,8 @@ cosign verify ghcr.io/pando85/helm-charts/passless-raa:<version> \
 
 The chart and the image have the same version. If you set `image.tag`, change it with the chart: an image up to
 0.32 has no `/readyz`, so with this chart its pod never becomes ready, and with `peers` one that is older than the
-chart may end all sessions at each update instead of draining. Read the
+chart may end all sessions at each update instead of draining. An image older than 0.37.0 also needs
+`passless.browserCdpExpose: port`, or its MCP servers cannot reach the browser. Read the
 [release notes](https://github.com/pando85/passless/releases) first.
 
 ```bash

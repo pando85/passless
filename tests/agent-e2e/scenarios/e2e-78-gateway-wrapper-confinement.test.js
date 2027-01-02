@@ -27,7 +27,7 @@ const filesUnder = dir => {
 // reach on the gateway host. Through a real session:
 //   - `browser_take_screenshot` and `browser_snapshot` list no `filename` argument, and a call with one is refused
 //     (-32602, audit outcome `refused`) without a file being written, wherever it points;
-//   - the wrapper (and the Playwright MCP server, which inherits it) runs in a fresh `raa-session-*` directory of mode
+//   - the wrapper (and the Playwright MCP server, which inherits it) runs in a fresh `raa-tmp-*` directory of mode
 //     0700 in the gateway's temp dir, removed with every file in it when the session ends (DELETE);
 //   - their environment is the gateway's allowlist: the gateway's own RUST_LOG and the daemon-only PASSLESS_* variables
 //     of its environment do not reach them, the external principal and the hermetic HOME/XDG_* do.
@@ -53,7 +53,7 @@ scenario({ id: 'E2E-78', exposeModes: ['port', 'pipe'], relay: true, title: 'raa
   const [wrapper] = gw.wrappers('playwright');
   assert.ok(wrapper, 'the session runs a Playwright wrapper');
   const dir = cwdOf(wrapper);
-  assert.ok(dir && path.basename(dir).startsWith('raa-session-'), `the wrapper's working directory: ${dir}`);
+  assert.ok(dir && path.basename(dir).startsWith('raa-tmp-'), `the wrapper's working directory: ${dir}`);
   assert.equal(path.dirname(dir), fs.realpathSync(gw.env.TMPDIR), 'in the gateway temp dir');
   const st = fs.statSync(dir);
   assert.equal(st.mode & 0o777, 0o700, `mode ${(st.mode & 0o777).toString(8)}`);

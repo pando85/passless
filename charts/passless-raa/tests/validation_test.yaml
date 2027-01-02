@@ -12,6 +12,9 @@ tests:
   - it: Refuses the units of Docker, where m is a thousandth in Kubernetes
     set: {runSize: 512m}
     asserts: [{failedTemplate: {errorPattern: "runSize"}}]
+  - it: Refuses them for /tmp too
+    set: {tmpSize: 512m}
+    asserts: [{failedTemplate: {errorPattern: "tmpSize"}}]
   - it: Refuses to have metrics scraped that are off
     set: {metrics.serviceMonitor.enabled: true}
     asserts: [{failedTemplate: {errorPattern: "needs metrics.enabled"}}]

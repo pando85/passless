@@ -117,6 +117,25 @@ mode the new passkey is written into your own credential store, so the profile m
 `acknowledge_same_user_registration`. In `isolated` mode it lands in the profile's own store. Keep
 `register = "deny"` once enrollment is done.
 
+### At most 512 passkeys
+
+An agent creates no passkey in a store that has 512 or more, the same limit as in the
+[sync](../raa/sync-server.md). Nobody is asked then, the page gets `NotAllowedError`, and the audit has the reason
+`passkey_limit`. Sign-ins still work, and no passkey is deleted. In `same-user` mode your own passkeys count too, but you can
+create more of them yourself: the limit is only for agents.
+
+In Vault, other pods and the sync can store passkeys at the same moment. So the daemon counts again after it has stored
+one, and takes it back if there are more than 512 now. The page then gets the same error, and can try again.
+
+To let the agent create passkeys again, delete those that you no longer need until fewer than 512 are left:
+
+- in the store of an `isolated` profile with `passless agent-admin credential delete`;
+- in your own store with `passless client delete`;
+- on a server ([RAA](../raa/README.md)) the files below `/data/fido2/<site>/`, followed by a restart, or
+  [in Vault](../raa/vault.md) with `vault kv metadata delete`.
+
+### In your own store
+
 A same-user profile that may register at one site (`"request"` asks you first; `"allow"` does not):
 
 ```toml

@@ -791,6 +791,11 @@
           },
           "description": "Replaces the browser's command."
         },
+        "browserCdpExpose": {
+          "type": "string",
+          "enum": ["pipe", "port"],
+          "description": "How the MCP servers reach a browser: through the daemon, or at a port."
+        },
         "browserProfileMib": {
           "type": "integer",
           "minimum": 64,
@@ -1050,6 +1055,11 @@
     "runSize": {
       "type": "string",
       "description": "Size of /run/passless, which holds the profiles of the browsers. Empty: by passless.browserProfileMib and gateway.maxSessions.",
+      "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
+    },
+    "tmpSize": {
+      "type": "string",
+      "description": "Size of /tmp, which holds the temporary files of the MCP servers. Empty: by gateway.maxSessions.",
       "pattern": "^([0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?)?$"
     },
     "resources": {

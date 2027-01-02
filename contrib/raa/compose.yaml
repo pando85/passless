@@ -44,7 +44,8 @@ services:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp
+      # Temporary files of the MCP servers: 64 MiB for each session, in memory.
+      - /tmp:size=512m
       - /run/passless:uid=10001,gid=10001,mode=0700
     shm_size: 256m
     networks:

@@ -682,6 +682,10 @@ pub fn dispatch_mcp(
             ),
             McpAdapter::Install { .. } => unreachable!("handled above"),
         };
+    let temp_dir = match adapter {
+        McpAdapter::ChromeDevtools { temp_dir, .. } => temp_dir.as_deref(),
+        _ => None,
+    };
     let adapter_name = entry_parts(profile, kind, ToolFlags::default()).1[2].clone();
     if !in_principal_session(profile)? {
         // Resolve npx here: the principal session runs with the daemon's environment, whose PATH
@@ -724,6 +728,9 @@ pub fn dispatch_mcp(
         if with_site_tools {
             args.push(WITH_SITE_TOOLS_FLAG.to_string());
         }
+        if let Some(dir) = temp_dir {
+            args.extend(["--temp-dir".to_string(), dir.display().to_string()]);
+        }
         if !extra.is_empty() {
             args.push("--".to_string());
             args.extend(extra.iter().cloned());
@@ -757,9 +764,22 @@ pub fn dispatch_mcp(
                 &npx,
                 package.as_deref(),
                 extra,
+                temp_dir,
                 tools,
             )
         }
+    }
+}
+
+/// Let `command` put its temporary files in `dir`, unless this user may not write there: the session can run as
+/// another Unix user than the gateway, whose directory it is.
+fn use_temp_dir(command: &mut Command, dir: &Path) {
+    use nix::unistd::{AccessFlags, access};
+    match access(dir, AccessFlags::W_OK | AccessFlags::X_OK) {
+        Ok(()) => {
+            command.env("TMPDIR", dir);
+        }
+        Err(e) => log::debug!("temporary files do not go to {}: {e}", dir.display()),
     }
 }
 
@@ -778,6 +798,7 @@ fn run_chrome_devtools(
     npx: &Path,
     package: Option<&str>,
     extra: &[String],
+    temp_dir: Option<&Path>,
     tools: Tools,
 ) -> Result<()> {
     let status = wait_intercepting(
@@ -800,6 +821,9 @@ fn run_chrome_devtools(
     let mut child = Command::new(&command[0]);
     child.args(&command[1..]);
     prepend_path_dir(&mut child, command[0].parent());
+    if let Some(dir) = temp_dir {
+        use_temp_dir(&mut child, dir);
+    }
     spawn_without_capability(&mut child);
     // The server is bound to this browser's websocket: when the browser is gone (closed, or its
     // owning session ended) the server would only fail every call, so it exits and the MCP
@@ -914,6 +938,20 @@ mod tests {
             cdp_exposure: Some("pipe".into()),
             ..status("attached", true)
         }
+    }
+
+    #[test]
+    fn temporary_files_go_to_a_directory_that_can_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = |dir: &Path| {
+            let mut command = Command::new("true");
+            use_temp_dir(&mut command, dir);
+            let set = command.get_envs().next();
+            set.map(|(name, value)| (name.to_owned(), value.unwrap().to_owned()))
+        };
+        let expected = ("TMPDIR".into(), dir.path().as_os_str().to_owned());
+        assert_eq!(temp_dir(dir.path()), Some(expected));
+        assert_eq!(temp_dir(&dir.path().join("not-there")), None);
     }
 
     #[test]

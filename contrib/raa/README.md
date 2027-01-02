@@ -37,7 +37,7 @@ tests.
 docker run -d --name raa --stop-timeout 45 \
   --security-opt seccomp=contrib/raa/seccomp.json \
   --security-opt no-new-privileges --cap-drop ALL \
-  --read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
+  --read-only --tmpfs /tmp:size=512m --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 \
   --shm-size 256m \
   -v raa-data:/data \
   -e PASSLESS_ENCRYPTION_KEY \
@@ -122,7 +122,7 @@ They need docker, node and openssl (`smoke-compose.sh`, `smoke-oidc.sh` and `smo
 `smoke-firecrawl.sh` docker compose). Each but the last builds
 the images, starts a test relying party (`https://rp-a.test`, from `tests/agent-e2e`) and, through
 the gateway with allowlisted tools only, creates a passkey and signs in; the relying party confirms
-that both ceremonies verified. `smoke.sh` then tries the browser's DevTools port, local files and
+that both ceremonies verified. `smoke.sh` then tries the port at which the MCP server reaches the browser, local files and
 `chrome://` pages with Playwright and chrome-devtools, directly and through a redirect from the
 relying party, and fails if one loads. `smoke-pass.sh` also checks that the entrypoint refuses bad
 inputs.

@@ -103,6 +103,7 @@ grep -q '^passless_up 1' "$work/metrics.log"
 grep -q '^passless_audit_works 1' "$work/metrics.log"
 grep -q '^passless_config_applied 1' "$work/metrics.log"
 grep -q '^passless_profile_volume_size_bytes [1-9]' "$work/metrics.log"
+grep -q '^raa_gateway_temp_volume_size_bytes 536870912$' "$work/metrics.log"
 
 say "the browser's network cannot reach the cluster's API"
 # shellcheck disable=SC2016 # JavaScript

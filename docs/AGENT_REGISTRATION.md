@@ -76,7 +76,7 @@ result, and a reservation is written before the key exists
 
 | Symptom | Cause and fix |
 |---|---|
-| Page gets `NotAllowedError` | No rule with `register = "allow"` (exact) or `"request"` (exact, or `*` with the acknowledgements), a denied or timed-out prompt, a refusal without a prompt (`wildcard_registration_cap`, `wildcard_registration_rate`, `wildcard_registration_cooldown`), or a background tab. Check the audit. |
+| Page gets `NotAllowedError` | No rule with `register = "allow"` (exact) or `"request"` (exact, or `*` with the acknowledgements), a denied or timed-out prompt, a refusal without a prompt (`wildcard_registration_cap`, `wildcard_registration_rate`, `wildcard_registration_cooldown`), a store with 512 passkeys (`passkey_limit`), or a background tab. Check the audit. |
 | Page gets `InvalidStateError` | The site's `excludeCredentials` matched an existing credential. Delete the old one or use another account. |
 | Page gets `NotSupportedError` | The request asked for an unsupported extension, enterprise attestation or only unsupported algorithms. |
 | `401 invalid_bearer` / `bearer_revoked` | The browser exited or its lease was revoked. Start a new session. |

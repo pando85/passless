@@ -29,6 +29,7 @@ use crate::session::{BridgeError, Purpose, Session, Wrapper, longest_end, short}
 use crate::share::{Full, Limits, Share, Shares};
 use crate::snapshot::inline_snapshots;
 use crate::starts::{Starts, TooMany};
+use crate::temp_files::{self, FullVolume};
 use crate::tls::ServerTls;
 use crate::token::{Principal, TokenFile};
 use crate::unlock::Stores;
@@ -579,6 +580,7 @@ struct Gateway {
     /// Those of users whom this gateway does not know.
     strangers: Shares,
     lookups: Shares,
+    full_volume: FullVolume,
     audit: Arc<Audit>,
     backoff: Backoff,
     sessions: Mutex<HashMap<SessionKey, Arc<Session>>>,
@@ -758,6 +760,7 @@ pub async fn serve(
         bodies: Shares::new(BODIES),
         strangers: Shares::new(STRANGERS),
         lookups: Shares::new(config.lookups),
+        full_volume: FullVolume::default(),
         backoff: Backoff::new(config.backoff),
         config,
         audit: audit.into(),
@@ -1767,14 +1770,21 @@ impl Gateway {
         }
 
         let forwarded = self.forward(session, message, id.clone(), waiter, memory);
-        match forwarded.await {
-            Ok(mut response) => {
-                if method == "tools/call"
-                    && session.server == McpServer::Playwright
-                    && let Some(workdir) = session.workdir()
-                {
-                    inline_snapshots(&mut response, &workdir);
+        let mut answer = forwarded.await;
+        if method == "tools/call"
+            && let Some(workdir) = session.workdir()
+        {
+            if let Ok(response) = &mut answer {
+                if session.server == McpServer::Playwright {
+                    inline_snapshots(response, &workdir);
                 }
+                self.full_volume.explain(response);
+            }
+            // Not before the snapshot is in the answer.
+            let _ = tokio::task::spawn_blocking(move || temp_files::trim(&workdir)).await;
+        }
+        match answer {
+            Ok(mut response) => {
                 if tool
                     .as_deref()
                     .is_some_and(|tool| !session.server.answers_in_json(tool))
@@ -2682,13 +2692,23 @@ async fn serve_here(
     Ok(json_response(StatusCode::OK, &answer))
 }
 
-/// End idle sessions, sessions of revoked tokens and sessions whose wrapper exited.
+/// How often to look for the directories of sessions that nobody uses any more.
+const LEFTOVERS_EVERY: Duration = Duration::from_secs(60);
+
+/// End idle sessions, sessions of revoked tokens and sessions whose wrapper exited. Also delete what killed
+/// gateways left.
 async fn reap(gateway: Arc<Gateway>) {
     let idle = gateway.config.idle_timeout;
     let drain_idle = gateway.config.drain.as_ref().map(|drain| drain.idle);
     let shortest = drain_idle.map_or(idle, |drain_idle| drain_idle.min(idle));
     let tick = (shortest / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
+    let mut looked_for_leftovers = None::<Instant>;
     loop {
+        // At the start too, before any session needs the space.
+        if looked_for_leftovers.is_none_or(|at| at.elapsed() >= LEFTOVERS_EVERY) {
+            looked_for_leftovers = Some(Instant::now());
+            let _ = tokio::task::spawn_blocking(temp_files::remove_leftovers).await;
+        }
         tokio::time::sleep(tick).await;
         gateway.backoff.prune(Instant::now());
         gateway.audit.flush_due();

@@ -25,6 +25,8 @@ tests:
       - {series: 'passless_vault_requests_total{job="passless-raa-metrics", namespace="raa", pod="a", operation="write", result="conflict"}', values: 0+5x130}
       - {series: 'passless_profile_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 89x130}
       - {series: 'passless_profile_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x130}
+      - {series: 'raa_gateway_temp_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 89x130}
+      - {series: 'raa_gateway_temp_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x130}
       - {series: 'passless_browser_crashes_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0 1 2 3x127}
       - {series: 'raa_gateway_forwards_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="answered"}', values: 0+9x130}
       # A node was lost for a minute.
@@ -199,6 +201,8 @@ tests:
       - {series: 'up{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 1x40}
       - {series: 'passless_profile_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 95x40}
       - {series: 'passless_profile_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x40}
+      - {series: 'raa_gateway_temp_volume_used_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 95x40}
+      - {series: 'raa_gateway_temp_volume_size_bytes{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 100x40}
       - {series: 'passless_browser_crashes_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x9 7x30}
       - {series: 'passless_browser_start_failures_total{job="passless-raa-metrics", namespace="raa", pod="a"}', values: 0x9 5x30}
       - {series: 'raa_gateway_auth_backoffs_total{job="passless-raa-metrics", namespace="raa", pod="a", outcome="blocked"}', values: 0x9 1x30}
@@ -208,6 +212,7 @@ tests:
         eval_time: 22m
         exp_samples:
           - {labels: '{alertname="PasslessProfileVolumeFull"}', value: 1}
+          - {labels: '{alertname="PasslessTempVolumeFull"}', value: 1}
           - {labels: '{alertname="PasslessBrowsersDoNotStart"}', value: 1}
           - {labels: '{alertname="PasslessBrowsersCrash"}', value: 1}
           - {labels: '{alertname="PasslessTokensTried"}', value: 1}

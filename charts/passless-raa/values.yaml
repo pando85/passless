@@ -254,6 +254,10 @@ passless:
   reloadRules: true
   ## Replaces the browser's command and its default flags; keep --headless=new
   browserCommand: []
+  ## How the MCP servers reach a browser. `pipe`: through the daemon, which filters what they send, and the browser opens
+  ## no port. `port`: directly, at a random port inside the pod. Images older than 0.37.0 need `port`.
+  ## Ref: https://github.com/pando85/passless/blob/master/docs/agents/browser-tools.md#pipe-mode
+  browserCdpExpose: pipe
   ## MiB that the profile of each browser may take, with its cache and what websites store in it. A browser that takes more
   ## is ended, and its agent is told why.
   browserProfileMib: 128
@@ -370,13 +374,18 @@ shmSize: 256Mi
 ## used of it counts as memory of the pod, and it is never larger than the pod's memory limit.
 runSize: ""
 
+## Size of /tmp, with the screenshots and other temporary files of the MCP servers, for example 1Gi. Empty: 64 MiB for each of
+## `gateway.maxSessions`, and for at least eight. The gateway deletes the oldest files of a session that has more than 32 MiB. When
+## /tmp is full, calls fail in all sessions. What is used of it counts as memory of the pod.
+tmpSize: ""
+
 ## Size of /data without `persistence`, for example 3Gi. Empty: no limit but those of `audit`. The kubelet ends a pod that
 ## takes more, with the sessions of all users. So leave room: both logs take up to 712 MiB, an export as much again.
 dataSize: ""
 
-## Memory that eight sessions take, with what the two volumes above hold: about 2.2 GiB with small pages, 4 GiB after two
-## large sites in each, and 6.5 GiB after eight. The limit suggested here, for eight sessions, has room for full volumes too:
-## a pod that goes over its limit is killed with all its sessions. The request is enough for one browser: set it to what your
+## Memory that eight sessions take, with what /dev/shm and /run/passless hold: about 2.2 GiB with small pages, 4 GiB after two
+## large sites in each, and 6.5 GiB after eight. A full /tmp adds 0.5 GiB, so 7 GiB, and the limit suggested here leaves 1 GiB
+## more: a pod that goes over its limit is killed with all its sessions. The request is enough for one browser: set it to what your
 ## pod uses, or it is among the first to go when its node runs out of memory.
 resources:
   requests:

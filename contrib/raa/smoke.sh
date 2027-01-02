@@ -7,14 +7,14 @@
 # Needs docker, node (>= 20) and openssl on the host. Run from anywhere:
 #   contrib/raa/smoke.sh
 # SMOKE_SKIP_BUILD=1 reuses the images; SMOKE_KEEP=1 keeps containers for inspection.
-# SMOKE_CDP_EXPOSE=pipe runs it with the daemon's CDP relay instead of the browser's DevTools port.
+# SMOKE_CDP_EXPOSE=port runs it with the browser's DevTools port instead of the daemon's CDP relay.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 image=${RAA_IMAGE:-passless-raa:smoke}
 rp_image=${RAA_RP_IMAGE:-passless-raa-smoke-rp:smoke}
-expose=${SMOKE_CDP_EXPOSE:-port}
+expose=${SMOKE_CDP_EXPOSE:-pipe}
 rp_id="rp-a.test"
 run_id=raa-smoke-$$
 net=$run_id
@@ -99,7 +99,7 @@ start_ms=$(date +%s%3N)
 # The run flags of README.md.
 docker run -d --name "$raa" --network "$net" \
 	--security-opt seccomp="$here/seccomp.json" --security-opt no-new-privileges --cap-drop ALL \
-	--read-only --tmpfs /tmp --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
+	--read-only --tmpfs /tmp:size=512m --tmpfs /run/passless:uid=10001,gid=10001,mode=0700 --shm-size 256m \
 	-p 127.0.0.1::8080 \
 	-v "$work/config.toml:/etc/passless/config.toml:ro" \
 	-e PASSLESS_ENCRYPTION_KEY="$(openssl rand -base64 32)" -e RAA_GATEWAY_ALLOW_PRIVATE="$rp_id" \

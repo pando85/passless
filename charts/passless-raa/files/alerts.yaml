@@ -164,6 +164,17 @@ groups:
           description: >-
             With no space left, no new browser starts, and sites in those that run cannot store anything. Raise
             runSize, or lower passless.browserProfileMib or gateway.maxSessions.
+      - alert: PasslessTempVolumeFull
+        expr: >-
+          raa_gateway_temp_volume_used_bytes{job="passless-raa-metrics"}
+          / raa_gateway_temp_volume_size_bytes{job="passless-raa-metrics"} > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The volume for temporary files in {{ $labels.pod }} is {{ $value | humanizePercentage }} full
+          description: >-
+            With no space left, the calls of all agents fail. It has space again when sessions end. Raise tmpSize, or lower
+            gateway.maxSessions.
       - alert: PasslessBrowsersDoNotStart
         expr: >-
           sum by (namespace, job, pod) (increase(passless_browser_start_failures_total{job="passless-raa-metrics"}[15m])) > 3
